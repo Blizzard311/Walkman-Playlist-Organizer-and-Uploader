@@ -3,6 +3,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.ComTypes;
 using System.Text;
@@ -352,9 +353,14 @@ namespace WpdTool
             try
             {
                 coll.Add(ref pv);
-                IPortableDevicePropVariantCollection results;
-                content.Delete(0, coll, out results);
-                if (results != null) Marshal.ReleaseComObject(results);
+                IPortableDevicePropVariantCollection results = null;
+                try
+                {
+                    int result = content.Delete(0, coll, out results);
+                    Marshal.ThrowExceptionForHR(result);
+                    if (result != 0) throw new IOException("设备未能删除该文件。");
+                }
+                finally { if (results != null) Marshal.ReleaseComObject(results); }
             }
             finally
             {
@@ -384,34 +390,91 @@ namespace WpdTool
         public void UploadBytes(byte[] bytes, string parentId, string remoteName, bool replaceExisting = true)
         {
             if (parentId == null) throw new Exception("目标文件夹不存在。");
-            if (replaceExisting) DeleteChild(parentId, remoteName);   // MTP create fails if the name already exists
+            var existing = Children(parentId).FirstOrDefault(entry =>
+                string.Equals(entry.Name, remoteName, StringComparison.OrdinalIgnoreCase));
+            if (existing == null)
+            {
+                CreateFile(bytes, parentId, remoteName);
+                return;
+            }
+            if (!replaceExisting || existing.IsFolder)
+                throw new IOException("设备上已有同名文件或文件夹：" + remoteName);
 
-            var vals = (IPortableDeviceValues)new PortableDeviceValues();
-            PropKey k;
-            k = P_PARENT; vals.SetStringValue(ref k, parentId);
-            k = P_NAME;   vals.SetStringValue(ref k, remoteName);
-            k = P_ORIG;   vals.SetStringValue(ref k, remoteName);
-            k = P_CT;     Guid g = CT_FILE; vals.SetGuidValue(ref k, ref g);
-            k = P_SIZE;   vals.SetUnsignedLargeIntegerValue(ref k, (ulong)bytes.Length);
+            // A disconnect after deleting the original must still leave a complete
+            // copy on the device. Verify the backup before touching the original.
+            byte[] previous = ReadAllBytes(existing.Id);
+            string backupName = "Walkman-backup-" + Guid.NewGuid().ToString("N") + ".bak";
+            CreateFile(previous, parentId, backupName);
+            WpdEntry backup = null;
+            for (int attempt = 0; attempt < 10 && backup == null; attempt++)
+            {
+                if (attempt > 0) System.Threading.Thread.Sleep(300);
+                backup = FindChildSafe(parentId, backupName);
+            }
+            if (backup == null || !previous.SequenceEqual(ReadAllBytes(backup.Id)))
+                throw new IOException("无法验证设备上的备份，原文件未替换：" + existing.Name);
 
-            IStream st; uint bufSize = 0; string cookie;
-            content.CreateObjectWithPropertiesAndData(vals, out st, ref bufSize, out cookie);
-            if (st == null) throw new Exception("设备拒绝创建文件：" + remoteName);
             try
             {
-                const int CHUNK = 256 * 1024;
+                DeleteObject(existing.Id);
+                CreateFile(bytes, parentId, remoteName);
+            }
+            catch (Exception ex)
+            {
+                try
+                {
+                    if (FindChild(parentId, existing.Name) == null && FindChild(parentId, remoteName) == null)
+                        CreateFile(previous, parentId, existing.Name);
+                }
+                catch (Exception recoveryError) { System.Diagnostics.Trace.TraceWarning(recoveryError.ToString()); }
+                throw new IOException("替换文件失败：" + remoteName + "。旧文件备份已保留在同一文件夹："
+                    + backupName + "\r\n" + ex.Message, ex);
+            }
+
+            try { DeleteObject(backup.Id); }
+            catch (Exception ex) { System.Diagnostics.Trace.TraceWarning(ex.ToString()); }
+        }
+
+        void CreateFile(byte[] bytes, string parentId, string remoteName)
+        {
+            var vals = (IPortableDeviceValues)new PortableDeviceValues();
+            IStream st = null;
+            IntPtr written = IntPtr.Zero;
+            try
+            {
+                PropKey k;
+                k = P_PARENT; vals.SetStringValue(ref k, parentId);
+                k = P_NAME;   vals.SetStringValue(ref k, remoteName);
+                k = P_ORIG;   vals.SetStringValue(ref k, remoteName);
+                k = P_CT;     Guid g = CT_FILE; vals.SetGuidValue(ref k, ref g);
+                k = P_SIZE;   vals.SetUnsignedLargeIntegerValue(ref k, (ulong)bytes.Length);
+
+                uint bufSize = 0; string cookie;
+                content.CreateObjectWithPropertiesAndData(vals, out st, ref bufSize, out cookie);
+                if (st == null) throw new IOException("设备拒绝创建文件：" + remoteName);
+
+                const int ChunkSize = 256 * 1024;
+                var chunk = new byte[Math.Min(ChunkSize, bytes.Length)];
+                written = Marshal.AllocHGlobal(sizeof(int));
                 int off = 0;
                 while (off < bytes.Length)
                 {
-                    int n = Math.Min(CHUNK, bytes.Length - off);
-                    byte[] chunk = new byte[n];
+                    int n = Math.Min(chunk.Length, bytes.Length - off);
                     Array.Copy(bytes, off, chunk, 0, n);
-                    st.Write(chunk, n, IntPtr.Zero);
+                    Marshal.WriteInt32(written, 0);
+                    st.Write(chunk, n, written);
+                    if (Marshal.ReadInt32(written) != n)
+                        throw new IOException("设备未能写入完整文件：" + remoteName);
                     off += n;
                 }
                 st.Commit(0);
             }
-            finally { Marshal.ReleaseComObject(st); }
+            finally
+            {
+                if (written != IntPtr.Zero) Marshal.FreeHGlobal(written);
+                if (st != null) Marshal.ReleaseComObject(st);
+                Marshal.ReleaseComObject(vals);
+            }
         }
 
         public void Dispose()

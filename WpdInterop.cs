@@ -20,11 +20,20 @@ namespace WpdTool
     [StructLayout(LayoutKind.Explicit)]
     public struct PropVariant
     {
+        [StructLayout(LayoutKind.Sequential)]
+        struct CountedPointer
+        {
+            public uint Count;
+            public IntPtr Pointer;
+        }
+
         [FieldOffset(0)] public ushort vt;
         [FieldOffset(2)] public ushort r1;
         [FieldOffset(4)] public ushort r2;
         [FieldOffset(6)] public ushort r3;
         [FieldOffset(8)] public IntPtr p;
+        // Reserve the full native union size on both x86 and x64.
+        [FieldOffset(8)] CountedPointer storage;
     }
 
     // ---- coclasses ----
@@ -154,7 +163,8 @@ namespace WpdTool
         void Transfer(out IPortableDeviceResources resources);
         void CreateObjectWithPropertiesOnly(IPortableDeviceValues values, [MarshalAs(UnmanagedType.LPWStr)] out string objectId);
         void CreateObjectWithPropertiesAndData(IPortableDeviceValues values, [MarshalAs(UnmanagedType.Interface)] out IStream data, ref uint optimalBufferSize, [MarshalAs(UnmanagedType.LPWStr)] out string cookie);
-        void Delete(uint options, IPortableDevicePropVariantCollection objectIds, out IPortableDevicePropVariantCollection results);
+        [PreserveSig]
+        int Delete(uint options, IPortableDevicePropVariantCollection objectIds, out IPortableDevicePropVariantCollection results);
         void GetObjectIDsFromPersistentUniqueIDs(IntPtr puids, out IntPtr objectIds);
         void Cancel();
         void Move(IntPtr objectIds, [MarshalAs(UnmanagedType.LPWStr)] string destFolder, out IntPtr results);

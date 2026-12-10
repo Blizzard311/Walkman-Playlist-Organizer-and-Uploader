@@ -1,1 +1,1 @@
-﻿M3U8歌单管理器.exe
+﻿Walkman歌单整理上传工具（M3U8）.exe

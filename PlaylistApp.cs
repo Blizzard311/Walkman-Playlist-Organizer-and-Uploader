@@ -1,4 +1,4 @@
-﻿// M3U8 歌单管理器 - a small WinForms front-end for the Walkman SD card.
+﻿// Walkman歌单整理上传工具（M3U8）
 // Manage .m3u8 playlists on the device over MTP (or on a local folder),
 // upload newly downloaded tracks and re-order them by rule or by hand.
 using System;
@@ -6,9 +6,16 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Text;
 using System.Windows.Forms;
 using WpdTool;
+
+[assembly: AssemblyVersion("2.1.0.0")]
+[assembly: AssemblyFileVersion("2.1.0.0")]
+[assembly: AssemblyInformationalVersion("2.1")]
+[assembly: AssemblyTitle(M3U8Tool.MainForm.AppName)]
+[assembly: AssemblyProduct(M3U8Tool.MainForm.AppName)]
 
 namespace M3U8Tool
 {
@@ -55,6 +62,8 @@ namespace M3U8Tool
 
     public class MainForm : Form
     {
+        internal const string AppName = "Walkman歌单整理上传工具（M3U8）";
+
         IBackend backend;
         PlaylistDoc doc;
         string savedPlaylistText;
@@ -89,7 +98,7 @@ namespace M3U8Tool
 
         public MainForm()
         {
-            Text = "Walkman 歌单管理器";
+            Text = AppName;
             Width = 1320;
             Height = 830;
             MinimumSize = new Size(990, 625);
@@ -152,7 +161,7 @@ namespace M3U8Tool
             header.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));
             header.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
-            header.Controls.Add(Heading("Walkman 歌单管理器", 18f), 0, 0);
+            header.Controls.Add(Heading(AppName, 18f), 0, 0);
             lblBackend = new Label
             {
                 Text = "● 未连接 Walkman", ForeColor = Muted, Dock = DockStyle.Fill,
@@ -201,7 +210,7 @@ namespace M3U8Tool
             btnRenPl = MkButton("重命名", 62);
             btnLoadPl = MkButton("重新载入", 74);
             btnNewPl.Click += (s, e) => NewPlaylist();
-            btnRefresh.Click += (s, e) => ConfirmPlaylistChange(RefreshPlaylists);
+            btnRefresh.Click += (s, e) => RefreshPlaylists();
             btnDelPl.Click += (s, e) => DeletePlaylist();
             btnRenPl.Click += (s, e) => RenamePlaylist();
             btnLoadPl.Click += (s, e) => ConfirmPlaylistChange(LoadSelectedPlaylist);
@@ -585,6 +594,7 @@ namespace M3U8Tool
         {
             if (backend == null) return;
             string keep = lstPlaylists.SelectedItem as string;
+            bool keepEdits = HasUnsavedPlaylist();
             List<string> list = null;
             RunBg("正在读取歌单列表…", () =>
             {
@@ -594,6 +604,14 @@ namespace M3U8Tool
             {
                 SetPlaylistList(list, keep);
                 SetStatus(string.Format("共 {0} 个歌单。", list.Count));
+                if (keepEdits)
+                {
+                    // A removed file becomes a draft so saving cannot overwrite
+                    // a different playlist that later takes the same name.
+                    if (lstPlaylists.SelectedItem == null) savedPlaylistText = null;
+                    UpdatePlaylistHeading();
+                    return;
+                }
                 LoadSelectedPlaylist();
             });
         }
@@ -913,10 +931,12 @@ namespace M3U8Tool
                 target = pick.SelectedPath;
             }
 
-            // read the checkbox on the UI thread - a WinForms control must not be
-            // touched from the worker thread that RunBg spins up
             bool wantCompanions = chkCompanions.Checked;
             alignCache.Clear();
+            var added = new List<TrackItem>();
+            int uploadedCount = 0;
+            Exception uploadError = null;
+            string failedName = null;
 
             RunBg("正在上传…", () =>
             {
@@ -968,44 +988,58 @@ namespace M3U8Tool
                     }
                 }
 
-                int audioCount = plan.Count(p => p[2] == "1");
-                int sideCount = plan.Count - audioCount;
+                var destinations = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var entry in plan)
+                {
+                    if (!destinations.Add(entry[1]))
+                        throw new IOException("本批次有多个文件要写入同一个名称：" + entry[1] + "。请先改名或分到不同的目标文件夹。");
+                }
 
-                // ---- upload ----
-                var added = new List<TrackItem>();
-                int done = 0;
                 foreach (var p in plan)
                 {
                     string local = p[0], remote = p[1];
                     bool isAudio = p[2] == "1";
-                    SetStatus(string.Format("正在上传 ({0}/{1})：{2}", ++done, plan.Count, remote));
-                    backend.Upload(local, target, remote);
+                    SetStatus(string.Format("正在上传 ({0}/{1})：{2}", uploadedCount + 1, plan.Count, remote));
+                    try { backend.Upload(local, target, remote); }
+                    catch (Exception ex)
+                    {
+                        Program.LogErr(ex);
+                        failedName = remote;
+                        uploadError = ex;
+                        break;
+                    }
+                    uploadedCount++;
                     if (!isAudio) continue;
                     var it = new TrackItem { Path = (target.Length == 0 ? remote : target.Replace('/', '\\') + "\\" + remote) };
                     it.Pre.Add(Rules.ExtInfFor(remote));
                     added.Add(it);
                     if (indexReady) index.Add(it.Path.Replace('\\', '/'));
                 }
-
-                BeginInvoke((Action)(() =>
-                {
-                    if (added.Count == 0)
-                    {
-                        SetStatus(string.Format("已上传 {0} 个文件（没有音频，未改歌单）。", plan.Count));
-                        return;
-                    }
-                    if (doc == null)
-                    {
-                        CreateDraftPlaylist();
-                        MessageBox.Show(this, "曲目已加入临时歌单「新歌单.m3u8」。\r\n点击“" + btnSaveDev.Text + "”即可保存歌单。", "提示");
-                    }
-                    doc.Items.AddRange(added);
-                    if (chkAutoSort.Checked) doc.Items.Sort(new Rules.PathComparer());
-                    RefreshTracks();
-                    SetStatus(string.Format("已上传 {0} 首音频和 {1} 个歌词或封面文件，歌单修改尚未保存。", audioCount, sideCount));
-                }));
             },
-            null);
+            () =>
+            {
+                if (added.Count > 0)
+                {
+                    if (doc == null) CreateDraftPlaylist();
+                    var paths = new HashSet<string>(doc.Items.Select(item => item.Path.Replace('\\', '/')), StringComparer.OrdinalIgnoreCase);
+                    int previousCount = doc.Items.Count;
+                    doc.Items.AddRange(added.Where(item => paths.Add(item.Path.Replace('\\', '/'))));
+                    if (chkAutoSort.Checked && doc.Items.Count > previousCount) doc.Items.Sort(new Rules.PathComparer());
+                    ApplyIndex();
+                    RefreshTracks();
+                }
+                if (uploadError != null)
+                {
+                    string message = string.Format("上传在 {0} 处中断，已上传 {1} 个文件。\r\n{2}",
+                        failedName, uploadedCount, uploadError.Message);
+                    if (HasUnsavedPlaylist()) message += "\r\n当前歌单有未保存的修改。";
+                    SetStatus(string.Format("上传中断，已上传 {0} 个文件。", uploadedCount));
+                    MessageBox.Show(this, message, "上传中断", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+                SetStatus(string.Format("已上传 {0} 首音频和 {1} 个其他文件。{2}", added.Count, uploadedCount - added.Count,
+                    HasUnsavedPlaylist() ? "歌单修改尚未保存。" : ""));
+            });
         }
 
         /// <summary>

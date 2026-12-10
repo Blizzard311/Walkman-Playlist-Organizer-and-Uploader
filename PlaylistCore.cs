@@ -280,6 +280,9 @@ namespace M3U8Tool
                 }
 
                 headerDone = true;
+                // ".\\" disambiguates a path beginning with '#' from a directive.
+                if (line.StartsWith(@".\#", StringComparison.Ordinal) || line.StartsWith("./#", StringComparison.Ordinal))
+                    line = line.Substring(2);
                 var it = new TrackItem { Path = line };
                 it.Pre.AddRange(pending);
                 pending.Clear();
@@ -298,6 +301,7 @@ namespace M3U8Tool
             foreach (var it in Items)
             {
                 foreach (var p in it.Pre) sb.Append(p).Append("\r\n");
+                if (it.Path.StartsWith("#", StringComparison.Ordinal)) sb.Append(@".\");
                 sb.Append(it.Path).Append("\r\n");
             }
             foreach (var t in Trailer) sb.Append(t).Append("\r\n");
