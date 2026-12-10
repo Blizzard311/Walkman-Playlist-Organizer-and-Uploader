@@ -381,10 +381,10 @@ namespace WpdTool
         /// Creates/replaces a file in parentId straight from memory.  Used for the
         /// playlists so nothing ever has to touch the TEMP directory.
         /// </summary>
-        public void UploadBytes(byte[] bytes, string parentId, string remoteName)
+        public void UploadBytes(byte[] bytes, string parentId, string remoteName, bool replaceExisting = true)
         {
             if (parentId == null) throw new Exception("目标文件夹不存在。");
-            DeleteChild(parentId, remoteName);   // MTP create fails if the name already exists
+            if (replaceExisting) DeleteChild(parentId, remoteName);   // MTP create fails if the name already exists
 
             var vals = (IPortableDeviceValues)new PortableDeviceValues();
             PropKey k;

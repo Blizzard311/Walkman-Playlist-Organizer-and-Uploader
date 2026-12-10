@@ -21,6 +21,7 @@ namespace M3U8Tool
         List<DirEntry> List(string relDir);          // relDir "" = the Music folder
         bool FileExists(string relPath);
         string ReadText(string relPath);
+        void CreateText(string relPath, string text); // fail if the destination already exists
         void WriteText(string relPath, string text); // create or replace
         void Upload(string localFile, string relDir, string remoteName);
         void DeleteFile(string relPath);
@@ -56,6 +57,18 @@ namespace M3U8Tool
 
         public bool FileExists(string rel) { return File.Exists(Full(rel)); }
         public string ReadText(string rel) { return File.ReadAllText(Full(rel), Encoding.UTF8); }
+
+        public void CreateText(string rel, string text)
+        {
+            string path = Full(rel);
+            string temp = Path.Combine(Path.GetDirectoryName(path), Guid.NewGuid().ToString("N") + ".tmp");
+            try
+            {
+                File.WriteAllText(temp, text, new UTF8Encoding(true));
+                File.Move(temp, path);
+            }
+            finally { File.Delete(temp); }
+        }
 
         public void WriteText(string rel, string text)
         {
@@ -147,14 +160,18 @@ namespace M3U8Tool
         public bool FileExists(string relPath) { return s.ResolveFile(basePath + "/" + relPath.Replace('\\', '/')) != null; }
         public string ReadText(string relPath) { return s.ReadTextFile(basePath + "/" + relPath.Replace('\\', '/')); }
 
-        public void WriteText(string relPath, string text)
+        public void CreateText(string relPath, string text) { WriteText(relPath, text, false); }
+
+        public void WriteText(string relPath, string text) { WriteText(relPath, text, true); }
+
+        void WriteText(string relPath, string text, bool replaceExisting)
         {
             // Straight from memory - no TEMP file, so nothing can fail on ACLs
             // or leave litter behind (that was the "访问被拒绝" on save).
             string dir = DirId(ParentOf(relPath));
             if (dir == null) throw new Exception("目标文件夹不存在：" + ParentOf(relPath));
             byte[] bytes = new UTF8Encoding(true).GetBytes(text);
-            s.UploadBytes(bytes, dir, NameOf(relPath));
+            s.UploadBytes(bytes, dir, NameOf(relPath), replaceExisting);
         }
 
         public void Upload(string localFile, string relDir, string remoteName)

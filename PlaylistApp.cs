@@ -57,18 +57,31 @@ namespace M3U8Tool
     {
         IBackend backend;
         PlaylistDoc doc;
+        string savedPlaylistText;
+        bool updatingPlaylistList;
         bool busy;
+        bool closeConfirmed;
         readonly HashSet<string> index = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         bool indexReady;
 
         // widgets
-        Label lblBackend;
+        static readonly Color Canvas = Color.FromArgb(237, 242, 247);
+        static readonly Color Ink = Color.FromArgb(27, 43, 64);
+        static readonly Color Muted = Color.FromArgb(80, 99, 121);
+        static readonly Color Border = Color.FromArgb(211, 222, 235);
+        static readonly Color Blue = Color.FromArgb(26, 81, 173);
+        static readonly Color BlueTint = Color.FromArgb(232, 240, 254);
+        static readonly Color Green = Color.FromArgb(26, 104, 77);
+        static readonly Color Amber = Color.FromArgb(139, 82, 10);
+        const string SaveToWalkmanLabel = "保存到 Walkman";
+
+        Label lblBackend, lblPlaylistName, lblPlaylistState;
         Button btnConnect, btnOpenFolder, btnRefresh;
         ListBox lstPlaylists;
         ListView lvTracks;
         Button btnNewPl, btnDelPl, btnRenPl, btnSync, btnLoadPl;
-        Button btnAddLocal, btnAddRemote, btnDelTrack, btnUp, btnDown, btnTop, btnBottom;
-        Button btnSort, btnSaveDev, btnExport, btnCheckIdx, btnReload;
+        Button btnAddLocal, btnAddRemote, btnDelTrack, btnUp, btnDown, btnSaveDev, btnMore;
+        ToolStripMenuItem menuExport;
         CheckBox chkAutoSort, chkCompanions;
         StatusStrip status;
         ToolStripStatusLabel statusLabel;
@@ -76,125 +89,311 @@ namespace M3U8Tool
 
         public MainForm()
         {
-            Text = "M3U8 歌单管理器  -  Walkman / NW-A306";
-            Width = 1220; Height = 760;
+            Text = "Walkman 歌单管理器";
+            Width = 1320;
+            Height = 830;
+            MinimumSize = new Size(990, 625);
             StartPosition = FormStartPosition.CenterScreen;
-            Font = new Font("Microsoft YaHei UI", 9f);
+            AutoScaleMode = AutoScaleMode.Dpi;
+            var fonts = FontFamily.Families.Select(f => f.Name).ToList();
+            string family = new[] { "Microsoft YaHei UI", "Noto Sans CJK SC" }.FirstOrDefault(fonts.Contains)
+                ?? SystemFonts.MessageBoxFont.Name;
+            Font = new Font(family, 10f);
+            BackColor = Canvas;
+            ForeColor = Ink;
 
-            var top = new FlowLayoutPanel { Dock = DockStyle.Top, Height = 40, Padding = new Padding(6, 6, 6, 0), AutoSize = false };
-            lblBackend = new Label { Text = "● 未连接", AutoSize = true, Padding = new Padding(0, 8, 14, 0), ForeColor = Color.Firebrick };
-            btnConnect = MkButton("连接 WALKMAN", 120);
-            btnOpenFolder = MkButton("打开本地文件夹…", 130);
-            btnRefresh = MkButton("刷新歌单", 90);
-            btnConnect.Click += (s, e) => ConnectDevice();
-            btnOpenFolder.Click += (s, e) => OpenLocalFolder();
-            btnRefresh.Click += (s, e) => RefreshPlaylists();
-            top.Controls.AddRange(new Control[] { lblBackend, btnConnect, btnOpenFolder, btnRefresh });
+            var shell = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3, Margin = Padding.Empty };
+            shell.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            shell.RowStyles.Add(new RowStyle(SizeType.Absolute, 92));
+            shell.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            shell.RowStyles.Add(new RowStyle(SizeType.Absolute, 34));
 
-            var split = new SplitContainer { Dock = DockStyle.Fill, FixedPanel = FixedPanel.Panel1 };
-
-            // ---------------- left: playlists ----------------
-            var left = new Panel { Dock = DockStyle.Fill };
-            var gbPl = new GroupBox { Text = "歌单 (.m3u8)", Dock = DockStyle.Fill };
-            lstPlaylists = new ListBox { Dock = DockStyle.Fill, IntegralHeight = false };
-            lstPlaylists.SelectedIndexChanged += (s, e) => { if (!busy) LoadSelectedPlaylist(); };
-            gbPl.Controls.Add(lstPlaylists);
-
-            var plBtns = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 96, Padding = new Padding(4) };
-            btnNewPl = MkButton("新建歌单", 96); btnDelPl = MkButton("删除歌单", 96);
-            btnRenPl = MkButton("重命名", 96); btnLoadPl = MkButton("重新载入", 96);
-            btnSync = MkButton("从设备文件夹同步…", 200);
-            btnNewPl.Click += (s, e) => NewPlaylist();
-            btnDelPl.Click += (s, e) => DeletePlaylist();
-            btnRenPl.Click += (s, e) => RenamePlaylist();
-            btnLoadPl.Click += (s, e) => LoadSelectedPlaylist();
-            btnSync.Click += (s, e) => SyncFromFolder();
-            plBtns.Controls.AddRange(new Control[] { btnNewPl, btnDelPl, btnRenPl, btnLoadPl, btnSync });
-            left.Controls.Add(gbPl);
-            left.Controls.Add(plBtns);
-            split.Panel1.Controls.Add(left);
-
-            // ---------------- right: tracks ----------------
-            var right = new Panel { Dock = DockStyle.Fill };
-            lvTracks = new ListView
+            var workspace = new TableLayoutPanel
             {
-                Dock = DockStyle.Fill,
-                View = View.Details,
-                FullRowSelect = true,
-                MultiSelect = true,
-                HideSelection = false,
-                AllowDrop = true,
-                GridLines = false
+                Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Padding = new Padding(22, 18, 22, 16),
+                Margin = Padding.Empty
             };
-            lvTracks.Columns.Add("#", 50);
-            lvTracks.Columns.Add("曲目", 420);
-            lvTracks.Columns.Add("相对路径", 480);
-            lvTracks.Columns.Add("状态", 90);
-            lvTracks.ItemDrag += (s, e) => { try { lvTracks.DoDragDrop(e.Item, DragDropEffects.Move); } catch { } };
-            lvTracks.DragEnter += LvDragEnter;
-            lvTracks.DragOver += LvDragOver;
-            lvTracks.DragDrop += LvDragDrop;
+            workspace.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 270));
+            workspace.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            workspace.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            workspace.Controls.Add(BuildPlaylistPane(), 0, 0);
+            workspace.Controls.Add(BuildTrackPane(), 1, 0);
 
-            var trBtns = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 132, Padding = new Padding(4) };
-            btnAddLocal = MkButton("添加本地文件并上传…", 180);
-            btnAddRemote = MkButton("添加设备上的曲目…", 170);
-            btnDelTrack = MkButton("移除选中", 90);
-            btnUp = MkButton("上移", 70); btnDown = MkButton("下移", 70);
-            btnTop = MkButton("置顶", 70); btnBottom = MkButton("置底", 70);
-            btnSort = MkButton("按规则排序", 110);
-            btnCheckIdx = MkButton("建立文件索引", 110);
-            btnSaveDev = MkButton("保存到设备", 110);
-            btnExport = MkButton("导出到本地…", 110);
-            btnReload = MkButton("放弃修改", 90);
-            chkAutoSort = new CheckBox { Text = "添加后自动按规则排序", AutoSize = true, Checked = true, Padding = new Padding(8, 8, 0, 0) };
-            chkCompanions = new CheckBox { Text = "同时上传同名歌词/封面(.lrc/.jpg)", AutoSize = true, Checked = true, Padding = new Padding(8, 8, 0, 0) };
-
-            btnAddLocal.Click += (s, e) => AddLocalFiles();
-            btnAddRemote.Click += (s, e) => AddRemoteTracks();
-            btnDelTrack.Click += (s, e) => RemoveSelected();
-            btnUp.Click += (s, e) => MoveSelected(-1);
-            btnDown.Click += (s, e) => MoveSelected(1);
-            btnTop.Click += (s, e) => MoveToEdge(true);
-            btnBottom.Click += (s, e) => MoveToEdge(false);
-            btnSort.Click += (s, e) => { if (doc != null) { doc.Items.Sort(new Rules.PathComparer()); RefreshTracks(); SetStatus("已按规则排序。"); } };
-            btnCheckIdx.Click += (s, e) => BuildIndex();
-            btnSaveDev.Click += (s, e) => SaveToDevice();
-            btnExport.Click += (s, e) => ExportLocal();
-            btnReload.Click += (s, e) => LoadSelectedPlaylist();
-
-            trBtns.Controls.AddRange(new Control[] {
-                btnAddLocal, btnAddRemote, btnDelTrack, btnUp, btnDown, btnTop, btnBottom,
-                btnSort, btnCheckIdx, chkAutoSort, chkCompanions, btnSaveDev, btnExport, btnReload
-            });
-            right.Controls.Add(lvTracks);
-            right.Controls.Add(trBtns);
-            split.Panel2.Controls.Add(right);
-
-            status = new StatusStrip();
+            status = new StatusStrip
+            {
+                Dock = DockStyle.Fill, Margin = Padding.Empty, Padding = new Padding(22, 0, 22, 0),
+                BackColor = Color.White, ForeColor = Muted, Font = Font
+            };
             statusLabel = new ToolStripStatusLabel("正在启动…") { Spring = true, TextAlign = ContentAlignment.MiddleLeft };
             progress = new ToolStripProgressBar { Visible = false, Style = ProgressBarStyle.Marquee, Width = 140 };
             status.Items.Add(statusLabel);
             status.Items.Add(progress);
 
-            Controls.Add(split);
-            Controls.Add(top);
-            Controls.Add(status);
+            shell.Controls.Add(BuildConnectionHeader(), 0, 0);
+            shell.Controls.Add(workspace, 0, 1);
+            shell.Controls.Add(status, 0, 2);
+            Controls.Add(shell);
 
-            // SplitterDistance can only be set once the control has a real width
-            Load += (s, e) =>
-            {
-                try { split.SplitterDistance = 330; } catch { }
-                // try to connect right away, so a plugged-in Walkman just works
-                // without the user having to press anything
-                BeginInvoke((Action)(() => ConnectDevice(true)));
-            };
-
+            // Try to connect automatically when a Walkman is already plugged in.
+            Load += (s, e) => BeginInvoke((Action)(() => ConnectDevice(true)));
+            UpdatePlaylistHeading();
             EnableUi(false);
         }
 
-        static Button MkButton(string text, int w)
+        Control BuildConnectionHeader()
         {
-            return new Button { Text = text, Width = w, Height = 28, Margin = new Padding(2, 2, 4, 2) };
+            var header = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 2, Padding = new Padding(24, 14, 24, 12),
+                BackColor = Color.White, Margin = Padding.Empty
+            };
+            header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            header.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 306));
+            header.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));
+            header.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+
+            header.Controls.Add(Heading("Walkman 歌单管理器", 18f), 0, 0);
+            lblBackend = new Label
+            {
+                Text = "● 未连接 Walkman", ForeColor = Muted, Dock = DockStyle.Fill,
+                TextAlign = ContentAlignment.MiddleLeft, AutoEllipsis = true, Margin = Padding.Empty
+            };
+            header.Controls.Add(lblBackend, 0, 1);
+
+            btnConnect = MkButton("连接 Walkman", 136, Blue);
+            btnOpenFolder = MkButton("打开本地文件夹…", 156);
+            btnConnect.Click += (s, e) => ConnectDevice();
+            btnOpenFolder.Click += (s, e) => OpenLocalFolder();
+            var actions = ActionBar(btnOpenFolder, btnConnect);
+            actions.FlowDirection = FlowDirection.RightToLeft;
+            actions.Padding = new Padding(0, 12, 0, 0);
+            header.Controls.Add(actions, 1, 0);
+            header.SetRowSpan(actions, 2);
+            return header;
+        }
+
+        Control BuildPlaylistPane()
+        {
+            var pane = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 4, Padding = new Padding(14, 14, 14, 10),
+                Margin = new Padding(0, 0, 14, 0), BackColor = Color.White
+            };
+            pane.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            pane.RowStyles.Add(new RowStyle(SizeType.Absolute, 39));
+            pane.RowStyles.Add(new RowStyle(SizeType.Absolute, 48));
+            pane.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            pane.RowStyles.Add(new RowStyle(SizeType.Absolute, 45));
+            pane.Controls.Add(Heading("歌单", 14f), 0, 0);
+
+            lstPlaylists = new ListBox
+            {
+                Dock = DockStyle.Fill, IntegralHeight = false, BorderStyle = BorderStyle.None,
+                DrawMode = DrawMode.OwnerDrawFixed, ItemHeight = Math.Max(34, Font.Height + 12),
+                BackColor = Color.White, ForeColor = Ink, Margin = new Padding(0, 0, 0, 8)
+            };
+            lstPlaylists.DrawItem += DrawPlaylistItem;
+            lstPlaylists.SelectedIndexChanged += (s, e) => ChangePlaylistSelection();
+
+            btnNewPl = MkButton("新建歌单", 107, Blue);
+            btnRefresh = MkButton("刷新歌单", 105);
+            btnDelPl = MkButton("删除歌单", 78);
+            btnRenPl = MkButton("重命名", 62);
+            btnLoadPl = MkButton("重新载入", 74);
+            btnNewPl.Click += (s, e) => NewPlaylist();
+            btnRefresh.Click += (s, e) => ConfirmPlaylistChange(RefreshPlaylists);
+            btnDelPl.Click += (s, e) => DeletePlaylist();
+            btnRenPl.Click += (s, e) => RenamePlaylist();
+            btnLoadPl.Click += (s, e) => ConfirmPlaylistChange(LoadSelectedPlaylist);
+
+            pane.Controls.Add(ActionBar(btnNewPl, btnRefresh), 0, 1);
+            pane.Controls.Add(lstPlaylists, 0, 2);
+            var footer = ActionBar(btnRenPl, btnDelPl, btnLoadPl);
+            footer.Padding = new Padding(0, 6, 0, 0);
+            pane.Controls.Add(footer, 0, 3);
+            return pane;
+        }
+
+        Control BuildTrackPane()
+        {
+            var pane = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 5, Padding = new Padding(20, 14, 20, 8),
+                Margin = Padding.Empty, BackColor = Color.White
+            };
+            pane.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            pane.RowStyles.Add(new RowStyle(SizeType.Absolute, 72));
+            pane.RowStyles.Add(new RowStyle(SizeType.Absolute, 52));
+            pane.RowStyles.Add(new RowStyle(SizeType.Absolute, 44));
+            pane.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            pane.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));
+
+            lvTracks = new ListView
+            {
+                Dock = DockStyle.Fill, View = View.Details, FullRowSelect = true, MultiSelect = true,
+                HideSelection = false, AllowDrop = true, GridLines = false, BorderStyle = BorderStyle.FixedSingle,
+                HeaderStyle = ColumnHeaderStyle.Nonclickable, OwnerDraw = true, Margin = Padding.Empty,
+                BackColor = Color.White, ForeColor = Ink
+            };
+            lvTracks.Columns.Add("#", 48, HorizontalAlignment.Left);
+            lvTracks.Columns.Add("曲目", 350);
+            lvTracks.Columns.Add("相对路径", 410);
+            lvTracks.Columns.Add("状态", 86);
+            lvTracks.DrawColumnHeader += DrawTrackColumnHeader;
+            lvTracks.DrawItem += (s, e) => { e.DrawDefault = true; };
+            lvTracks.DrawSubItem += (s, e) => { e.DrawDefault = true; };
+            lvTracks.SizeChanged += (s, e) => FitTrackColumns();
+            lvTracks.ItemDrag += (s, e) => { try { lvTracks.DoDragDrop(e.Item, DragDropEffects.Move); } catch { } };
+            lvTracks.DragEnter += LvDragEnter;
+            lvTracks.DragOver += LvDragOver;
+            lvTracks.DragDrop += LvDragDrop;
+
+            btnAddLocal = MkButton("上传本地文件…", 146, Blue);
+            btnAddRemote = MkButton("添加设备曲目…", 144);
+            btnSync = MkButton("从设备文件夹同步…", 172);
+            btnDelTrack = MkButton("移除选中", 94);
+            btnUp = MkButton("上移", 60);
+            btnDown = MkButton("下移", 60);
+            btnMore = MkButton("更多 ▾", 80);
+            btnAddLocal.Click += (s, e) => AddLocalFiles();
+            btnAddRemote.Click += (s, e) => AddRemoteTracks();
+            btnSync.Click += (s, e) => SyncFromFolder();
+            btnDelTrack.Click += (s, e) => RemoveSelected();
+            btnUp.Click += (s, e) => MoveSelected(-1);
+            btnDown.Click += (s, e) => MoveSelected(1);
+            var menu = new ContextMenuStrip { Font = Font };
+            menu.Items.Add("置顶", null, (s, e) => MoveToEdge(true));
+            menu.Items.Add("置底", null, (s, e) => MoveToEdge(false));
+            menu.Items.Add("按规则排序", null, (s, e) =>
+            {
+                if (doc == null) return;
+                doc.Items.Sort(new Rules.PathComparer());
+                RefreshTracks();
+                SetStatus("已按规则排序。");
+            });
+            menu.Items.Add("建立文件索引", null, (s, e) => BuildIndex());
+            menu.Items.Add(new ToolStripSeparator());
+            menuExport = (ToolStripMenuItem)menu.Items.Add("导出到本地…", null, (s, e) => ExportLocal());
+            menu.Items.Add("放弃修改", null, (s, e) => ConfirmPlaylistChange(LoadSelectedPlaylist));
+            btnMore.ContextMenuStrip = menu;
+            btnMore.Click += (s, e) => menu.Show(btnMore, new Point(0, btnMore.Height));
+
+            chkAutoSort = new CheckBox
+            {
+                Text = "添加后自动按规则排序", AutoSize = true, Checked = true, ForeColor = Muted,
+                Margin = new Padding(0, 8, 20, 0)
+            };
+            chkCompanions = new CheckBox
+            {
+                Text = "同时上传同名歌词和封面", AutoSize = true, Checked = true, ForeColor = Muted,
+                Margin = new Padding(0, 8, 0, 0)
+            };
+            pane.Controls.Add(BuildTrackHeading(), 0, 0);
+            var transfers = ActionBar(btnAddLocal, btnAddRemote, btnSync);
+            transfers.Padding = new Padding(0, 6, 0, 0);
+            pane.Controls.Add(transfers, 0, 1);
+            pane.Controls.Add(ActionBar(btnUp, btnDown, btnDelTrack, btnMore), 0, 2);
+            pane.Controls.Add(lvTracks, 0, 3);
+            pane.Controls.Add(ActionBar(chkAutoSort, chkCompanions), 0, 4);
+            return pane;
+        }
+
+        Control BuildTrackHeading()
+        {
+            var heading = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 2, Margin = Padding.Empty };
+            heading.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            heading.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 147));
+            heading.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));
+            heading.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            lblPlaylistName = Heading("未选择歌单", 18f);
+            lblPlaylistState = new Label
+            {
+                ForeColor = Muted, Dock = DockStyle.Fill, Margin = Padding.Empty, TextAlign = ContentAlignment.MiddleLeft
+            };
+
+            btnSaveDev = MkButton(SaveToWalkmanLabel, 142);
+            btnSaveDev.FlatAppearance.BorderSize = 0;
+            btnSaveDev.FlatAppearance.MouseOverBackColor = Color.FromArgb(20, 65, 145);
+            btnSaveDev.FlatAppearance.MouseDownBackColor = Color.FromArgb(17, 54, 121);
+            btnSaveDev.EnabledChanged += (s, e) =>
+            {
+                btnSaveDev.BackColor = btnSaveDev.Enabled ? Blue : Canvas;
+                btnSaveDev.ForeColor = btnSaveDev.Enabled ? Color.White : Muted;
+            };
+            btnSaveDev.Click += (s, e) => SaveToDevice();
+            var save = ActionBar(btnSaveDev);
+            save.FlowDirection = FlowDirection.RightToLeft;
+            save.Padding = new Padding(0, 12, 0, 0);
+            heading.Controls.Add(lblPlaylistName, 0, 0);
+            heading.Controls.Add(lblPlaylistState, 0, 1);
+            heading.Controls.Add(save, 1, 0);
+            heading.SetRowSpan(save, 2);
+            return heading;
+        }
+
+        Label Heading(string title, float size)
+        {
+            return new Label
+            {
+                Text = title, Font = new Font(Font.FontFamily, size, FontStyle.Bold), Dock = DockStyle.Fill,
+                Margin = Padding.Empty, TextAlign = ContentAlignment.MiddleLeft, AutoEllipsis = true
+            };
+        }
+
+        static FlowLayoutPanel ActionBar(params Control[] actions)
+        {
+            var row = new FlowLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty, WrapContents = false };
+            row.Controls.AddRange(actions);
+            return row;
+        }
+
+        static Button MkButton(string text, int width, Color? accent = null)
+        {
+            var button = new Button
+            {
+                Text = text, Width = width, Height = 34, Margin = new Padding(0, 0, 5, 0),
+                FlatStyle = FlatStyle.Flat, UseVisualStyleBackColor = false,
+                BackColor = accent.HasValue ? BlueTint : Color.White, ForeColor = accent ?? Ink
+            };
+            button.FlatAppearance.BorderColor = accent.HasValue ? Color.FromArgb(185, 205, 242) : Border;
+            button.FlatAppearance.MouseOverBackColor = Canvas;
+            return button;
+        }
+
+        void DrawPlaylistItem(object sender, DrawItemEventArgs e)
+        {
+            if (e.Index < 0) return;
+            bool selected = (e.State & DrawItemState.Selected) != 0;
+            var bounds = Rectangle.Inflate(e.Bounds, -1, -2);
+            using (var brush = new SolidBrush(selected ? BlueTint : Color.White))
+                e.Graphics.FillRectangle(brush, bounds);
+            if (selected)
+            {
+                using (var brush = new SolidBrush(Blue))
+                    e.Graphics.FillRectangle(brush, bounds.Left, bounds.Top, 3, bounds.Height);
+            }
+            bounds.Inflate(-11, 0);
+            TextRenderer.DrawText(e.Graphics, (string)lstPlaylists.Items[e.Index], e.Font, bounds, selected ? Blue : Ink,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            e.DrawFocusRectangle();
+        }
+
+        void FitTrackColumns()
+        {
+            int width = Math.Max(400, lvTracks.ClientSize.Width - SystemInformation.VerticalScrollBarWidth - 2);
+            int details = width - lvTracks.Columns[0].Width - lvTracks.Columns[3].Width;
+            lvTracks.Columns[1].Width = details * 46 / 100;
+            lvTracks.Columns[2].Width = details - lvTracks.Columns[1].Width;
+        }
+
+        void DrawTrackColumnHeader(object sender, DrawListViewColumnHeaderEventArgs e)
+        {
+            using (var brush = new SolidBrush(Canvas)) e.Graphics.FillRectangle(brush, e.Bounds);
+            using (var pen = new Pen(Border))
+                e.Graphics.DrawLine(pen, e.Bounds.Left, e.Bounds.Bottom - 1, e.Bounds.Right, e.Bounds.Bottom - 1);
+            var bounds = Rectangle.Inflate(e.Bounds, -5, 0);
+            TextRenderer.DrawText(e.Graphics, e.Header.Text, Font, bounds, Ink,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
         }
 
         // ------------------------------------------------------------ plumbing
@@ -207,24 +406,26 @@ namespace M3U8Tool
         void EnableUi(bool on)
         {
             foreach (var c in new Control[] { lstPlaylists, btnNewPl, btnDelPl, btnRenPl, btnLoadPl, btnSync,
-                btnAddLocal, btnAddRemote, btnDelTrack, btnUp, btnDown, btnTop, btnBottom, btnSort,
-                btnCheckIdx, btnSaveDev, btnExport, btnReload, chkAutoSort, chkCompanions,
+                btnAddLocal, btnAddRemote, btnDelTrack, btnUp, btnDown, btnMore, chkAutoSort, chkCompanions, lvTracks,
                 btnConnect, btnOpenFolder, btnRefresh })
                 c.Enabled = on;
+            btnSaveDev.Enabled = on && doc != null;
+            menuExport.Enabled = on && doc != null;
         }
 
         void SetBackendLabel()
         {
             if (backend == null)
             {
-                lblBackend.Text = "● 未连接";
-                lblBackend.ForeColor = Color.Firebrick;
+                lblBackend.Text = "● 未连接 Walkman";
+                lblBackend.ForeColor = Muted;
             }
             else
             {
                 lblBackend.Text = "● " + backend.Label;
-                lblBackend.ForeColor = Color.FromArgb(0, 128, 0);
+                lblBackend.ForeColor = backend.IsRemote ? Green : Blue;
             }
+            btnSaveDev.Text = backend != null && !backend.IsRemote ? "保存到电脑" : SaveToWalkmanLabel;
         }
 
         void RunBg(string statusText, Action work, Action after) { RunBg(statusText, work, after, false); }
@@ -251,7 +452,8 @@ namespace M3U8Tool
                         if (err != null)
                         {
                             SetBackendLabel();
-                            SetStatus((quiet ? "未能自动连接：" : "出错：") + err.Message.Replace("\r\n", " "));
+                            SetStatus(quiet ? "未能自动连接 Walkman。可以重试连接或打开本地文件夹。"
+                                : "出错：" + err.Message.Replace("\r\n", " "));
                             if (!quiet) MessageBox.Show(this, err.Message, "出错", MessageBoxButtons.OK, MessageBoxIcon.Error);
                         }
                         else if (after != null) after();
@@ -262,10 +464,11 @@ namespace M3U8Tool
         }
 
         // ------------------------------------------------------------- connect
-        void ConnectDevice() { ConnectDevice(false); }
+        void ConnectDevice() { ConfirmPlaylistChange(() => ConnectDevice(false)); }
 
         void ConnectDevice(bool quiet)
         {
+            WpdBackend next = null;
             RunBg("正在查找并连接设备…", () =>
             {
                 var devices = WpdSession.FindDevices();
@@ -273,82 +476,183 @@ namespace M3U8Tool
                     throw new Exception("没有找到便携设备。\r\n请确认 Walkman 已用 USB 连接电脑，并且屏幕已解锁。");
                 var pick = devices.FirstOrDefault(d => d.Name.IndexOf("WALKMAN", StringComparison.OrdinalIgnoreCase) >= 0) ?? devices[0];
                 var s = new WpdSession();
-                s.Open(pick.Id, "NW-A306", pick.Name);
-                var b = new WpdBackend(s, "Music");
+                try
+                {
+                    s.Open(pick.Id, "NW-A306", pick.Name);
+                    next = new WpdBackend(s, "Music");
+                }
+                catch { s.Dispose(); throw; }
                 if (backend != null) backend.Dispose();
-                backend = b;
-                index.Clear(); indexReady = false;
-            },
-            () =>
-            {
-                SetBackendLabel();
-                RefreshPlaylists();
-            }, quiet);
+            }, () => UseBackend(next), quiet);
         }
 
         void OpenLocalFolder()
         {
+            string path;
             using (var d = new FolderBrowserDialog())
             {
                 d.Description = "选择一个本地文件夹作为歌单根目录（相当于设备上的 Music 文件夹）";
                 if (d.ShowDialog(this) != DialogResult.OK) return;
-                if (backend != null) backend.Dispose();
-                backend = new FsBackend(d.SelectedPath);
-                index.Clear(); indexReady = false;
-                SetBackendLabel();
-                RefreshPlaylists();
+                path = d.SelectedPath;
             }
+            ConfirmPlaylistChange(() =>
+            {
+                if (backend != null) backend.Dispose();
+                UseBackend(new FsBackend(path));
+            });
+        }
+
+        void UseBackend(IBackend next)
+        {
+            backend = next;
+            index.Clear();
+            indexReady = false;
+            SetPlaylistList(new string[0], null);
+            SetPlaylistDocument(null);
+            SetBackendLabel();
+            RefreshPlaylists();
         }
 
         // ----------------------------------------------------------- playlists
+        bool HasUnsavedPlaylist()
+        {
+            return doc != null && (savedPlaylistText == null || doc.Serialize() != savedPlaylistText);
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            base.OnFormClosing(e);
+            if (e.Cancel || e.CloseReason != CloseReason.UserClosing || closeConfirmed || !HasUnsavedPlaylist()) return;
+
+            e.Cancel = true;
+            ConfirmPlaylistChange(() => BeginInvoke((Action)(() =>
+            {
+                closeConfirmed = true;
+                try { Close(); }
+                finally { closeConfirmed = false; }
+            })));
+        }
+
+        void ConfirmPlaylistChange(Action next)
+        {
+            if (busy) return;
+            if (!HasUnsavedPlaylist()) { next(); return; }
+
+            var choice = MessageBox.Show(this, "当前歌单有未保存的修改。\r\n是否先保存？",
+                "未保存的修改", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button3);
+            if (choice == DialogResult.Yes) SavePlaylist(next);
+            else if (choice == DialogResult.No) next();
+        }
+
+        void ChangePlaylistSelection()
+        {
+            if (busy || updatingPlaylistList) return;
+            string selected = lstPlaylists.SelectedItem as string;
+            if (HasUnsavedPlaylist()) SetPlaylistSelection(savedPlaylistText == null ? null : doc.Name);
+            ConfirmPlaylistChange(() =>
+            {
+                SetPlaylistSelection(selected);
+                LoadSelectedPlaylist();
+            });
+        }
+
+        void SetPlaylistSelection(string selected)
+        {
+            updatingPlaylistList = true;
+            try { lstPlaylists.SelectedItem = selected; }
+            finally { updatingPlaylistList = false; }
+        }
+
+        void SetPlaylistList(IEnumerable<string> names, string selected)
+        {
+            var sorted = names.OrderBy(name => name, StringComparer.OrdinalIgnoreCase).ToArray();
+            updatingPlaylistList = true;
+            lstPlaylists.BeginUpdate();
+            try
+            {
+                lstPlaylists.Items.Clear();
+                lstPlaylists.Items.AddRange(sorted);
+                lstPlaylists.SelectedItem = selected;
+            }
+            finally
+            {
+                lstPlaylists.EndUpdate();
+                updatingPlaylistList = false;
+            }
+        }
+
         void RefreshPlaylists()
         {
             if (backend == null) return;
             string keep = lstPlaylists.SelectedItem as string;
+            List<string> list = null;
             RunBg("正在读取歌单列表…", () =>
             {
-                var list = new List<string>();
-                foreach (var e in backend.List(""))
-                    if (!e.IsFolder && (e.Name.EndsWith(".m3u8", StringComparison.OrdinalIgnoreCase) || e.Name.EndsWith(".m3u", StringComparison.OrdinalIgnoreCase)))
-                        list.Add(e.Name);
-                list.Sort(StringComparer.OrdinalIgnoreCase);
-                BeginInvoke((Action)(() =>
-                {
-                    lstPlaylists.BeginUpdate();
-                    lstPlaylists.Items.Clear();
-                    foreach (var n in list) lstPlaylists.Items.Add(n);
-                    lstPlaylists.EndUpdate();
-                    if (keep != null && lstPlaylists.Items.Contains(keep)) lstPlaylists.SelectedItem = keep;
-                }));
+                list = backend.List("").Where(e => !e.IsFolder && IsPlaylistName(e.Name)).Select(e => e.Name).ToList();
             },
             () =>
             {
-                SetStatus(string.Format("共 {0} 个歌单。", lstPlaylists.Items.Count));
-                if (lstPlaylists.SelectedItem != null) LoadSelectedPlaylist();
+                SetPlaylistList(list, keep);
+                SetStatus(string.Format("共 {0} 个歌单。", list.Count));
+                LoadSelectedPlaylist();
             });
         }
 
         void LoadSelectedPlaylist()
         {
-            if (backend == null) return;
+            if (busy || backend == null) return;
             string name = lstPlaylists.SelectedItem as string;
-            if (name == null) { doc = null; RefreshTracks(); return; }
+            SetPlaylistDocument(null);
+            if (name == null) return;
+            PlaylistDoc loaded = null;
             RunBg("正在载入 " + name + " …", () =>
             {
-                string text = backend.ReadText(name);
-                var d = PlaylistDoc.Parse(name, text);
-                BeginInvoke((Action)(() =>
-                {
-                    doc = d;
-                    ApplyIndex();
-                    RefreshTracks();
-                }));
+                loaded = PlaylistDoc.Parse(name, backend.ReadText(name));
             },
-            () => SetStatus(string.Format("已载入 {0}：{1} 首。", doc.Name, doc.Items.Count)));
+            () =>
+            {
+                SetPlaylistDocument(loaded);
+                SetStatus(string.Format("已载入 {0}：{1} 首。", doc.Name, doc.Items.Count));
+            });
+        }
+
+        void SetPlaylistDocument(PlaylistDoc playlist)
+        {
+            doc = playlist;
+            savedPlaylistText = playlist == null ? null : playlist.Serialize();
+            ApplyIndex();
+            RefreshTracks();
+        }
+
+        static bool IsPlaylistName(string name)
+        {
+            return !string.IsNullOrEmpty(name) && (name.EndsWith(".m3u8", StringComparison.OrdinalIgnoreCase)
+                || name.EndsWith(".m3u", StringComparison.OrdinalIgnoreCase));
+        }
+
+        string AskPlaylistName(string title, string prompt, string initialName)
+        {
+            string name = InputForm.Ask(this, title, prompt, initialName);
+            if (string.IsNullOrWhiteSpace(name)) return null;
+            name = name.Trim();
+            if (name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || name.IndexOf('/') >= 0 || name.IndexOf('\\') >= 0)
+            {
+                MessageBox.Show(this, "请输入歌单文件名。", "文件名无效", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return null;
+            }
+            return IsPlaylistName(name) ? name : name + ".m3u8";
+        }
+
+        void EnsurePlaylistNameAvailable(string name)
+        {
+            if (backend.List("").Any(e => string.Equals(e.Name, name, StringComparison.OrdinalIgnoreCase)))
+                throw new IOException("已存在同名文件或文件夹：" + name + "。请换一个名字。");
         }
 
         void RefreshTracks()
         {
+            btnSaveDev.Enabled = !busy && doc != null;
+            menuExport.Enabled = !busy && doc != null;
             lvTracks.BeginUpdate();
             lvTracks.Items.Clear();
             if (doc != null)
@@ -358,51 +662,67 @@ namespace M3U8Tool
                     var t = doc.Items[i];
                     string st = t.ExistsState == 0 ? "未检查" : (t.ExistsState == 1 ? "存在" : "缺失");
                     var lvi = new ListViewItem(new[] { (i + 1).ToString(), t.FileName, t.Path, st });
-                    if (t.ExistsState == 2) lvi.ForeColor = Color.Firebrick;
+                    lvi.BackColor = i % 2 == 0 ? Color.White : Color.FromArgb(245, 248, 252);
+                    lvi.UseItemStyleForSubItems = false;
+                    foreach (ListViewItem.ListViewSubItem cell in lvi.SubItems) cell.BackColor = lvi.BackColor;
+                    lvi.SubItems[0].ForeColor = Muted;
+                    lvi.SubItems[2].ForeColor = Muted;
+                    lvi.SubItems[3].ForeColor = t.ExistsState == 2 ? Color.Firebrick : (t.ExistsState == 1 ? Green : Muted);
                     lvTracks.Items.Add(lvi);
                 }
             }
             lvTracks.EndUpdate();
-            Text = "M3U8 歌单管理器  -  " + (backend == null ? "未连接" : backend.Label)
-                 + (doc == null ? "" : "  |  " + doc.Name + "  " + doc.Items.Count + " 首");
+            UpdatePlaylistHeading();
+        }
+
+        void UpdatePlaylistHeading()
+        {
+            lblPlaylistName.Text = doc == null ? "未选择歌单" : doc.Name;
+            bool unsaved = HasUnsavedPlaylist();
+            lblPlaylistState.Text = doc == null ? "" : string.Format("{0} 首   ·   {1}", doc.Items.Count,
+                unsaved ? "有未保存修改" : "已保存");
+            lblPlaylistState.ForeColor = unsaved ? Amber : Muted;
         }
 
         void NewPlaylist()
         {
             if (backend == null) return;
-            string name = InputForm.Ask(this, "新建歌单", "歌单文件名（会自动补上 .m3u8）：", "新歌单");
-            if (string.IsNullOrEmpty(name)) return;
-            name = name.Trim();
-            if (!name.EndsWith(".m3u8", StringComparison.OrdinalIgnoreCase) && !name.EndsWith(".m3u", StringComparison.OrdinalIgnoreCase))
-                name += ".m3u8";
-            string finalName = name;
-            RunBg("正在创建 " + finalName + " …", () =>
+            string name = AskPlaylistName("新建歌单", "歌单文件名（会自动补上 .m3u8）：", "新歌单");
+            if (name == null) return;
+            RunBg("正在创建 " + name + " …", () =>
             {
-                backend.WriteText(finalName, "#EXTM3U\r\n");
+                EnsurePlaylistNameAvailable(name);
+                backend.CreateText(name, "#EXTM3U\r\n");
             },
-            () => { RefreshPlaylists(); SetStatus("已创建：" + finalName); });
+            () =>
+            {
+                SetPlaylistList(lstPlaylists.Items.Cast<string>().Concat(new[] { name }), lstPlaylists.SelectedItem as string);
+                SetStatus("已创建：" + name);
+            });
         }
 
         void DeletePlaylist()
         {
             string name = lstPlaylists.SelectedItem as string;
             if (name == null || backend == null) return;
-            if (MessageBox.Show(this, "确定要从" + (backend.IsRemote ? "设备" : "磁盘") + "删除歌单\r\n" + name + " 吗？\r\n（只会删除歌单文件，不会删除歌曲）",
+            string pending = doc != null && doc.Name == name && HasUnsavedPlaylist() ? "\r\n该歌单的未保存修改也会丢弃。" : "";
+            if (MessageBox.Show(this, "确定要从" + (backend.IsRemote ? "设备" : "磁盘") + "删除歌单\r\n" + name + " 吗？\r\n（只会删除歌单文件，不会删除歌曲）" + pending,
                     "确认删除", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
             RunBg("正在删除…", () => backend.DeleteFile(name),
-                () => { doc = null; RefreshTracks(); RefreshPlaylists(); SetStatus("已删除：" + name); });
+                () =>
+                {
+                    SetPlaylistList(lstPlaylists.Items.Cast<string>().Where(n => n != name), null);
+                    SetPlaylistDocument(null);
+                    SetStatus("已删除：" + name);
+                });
         }
 
         void RenamePlaylist()
         {
             string name = lstPlaylists.SelectedItem as string;
             if (name == null || backend == null) return;
-            string nn = InputForm.Ask(this, "重命名歌单", "新的文件名：", name);
-            if (string.IsNullOrEmpty(nn) || nn == name) return;
-            nn = nn.Trim();
-            if (!nn.EndsWith(".m3u8", StringComparison.OrdinalIgnoreCase) && !nn.EndsWith(".m3u", StringComparison.OrdinalIgnoreCase))
-                nn += ".m3u8";
-            string to = nn;
+            string to = AskPlaylistName("重命名歌单", "新的文件名：", name);
+            if (to == null || to == name) return;
             if (string.Equals(to, name, StringComparison.OrdinalIgnoreCase))
             {
                 MessageBox.Show(this,
@@ -413,10 +733,16 @@ namespace M3U8Tool
             }
             RunBg("正在重命名…", () =>
             {
-                backend.WriteText(to, backend.ReadText(name));
+                EnsurePlaylistNameAvailable(to);
+                backend.CreateText(to, backend.ReadText(name));
                 backend.DeleteFile(name);
             },
-            () => { RefreshPlaylists(); SetStatus("已重命名为：" + to); });
+            () =>
+            {
+                SetPlaylistList(lstPlaylists.Items.Cast<string>().Select(n => n == name ? to : n), to);
+                if (doc != null) { doc.Name = to; RefreshTracks(); }
+                SetStatus("已重命名为：" + to);
+            });
         }
 
         // ------------------------------------------------------------- tracks
@@ -426,7 +752,7 @@ namespace M3U8Tool
             var idx = lvTracks.SelectedIndices.Cast<int>().OrderByDescending(i => i).ToList();
             foreach (var i in idx) doc.Items.RemoveAt(i);
             RefreshTracks();
-            SetStatus(string.Format("已移除 {0} 首（尚未写入设备，记得保存）。", idx.Count));
+            SetStatus(string.Format("已从歌单移除 {0} 首，修改尚未保存。", idx.Count));
         }
 
         void MoveSelected(int dir)
@@ -485,6 +811,7 @@ namespace M3U8Tool
         void LvDragDrop(object sender, DragEventArgs e)
         {
             lvTracks.InsertionMark.Index = -1;
+            if (busy) return;
             if (e.Data.GetDataPresent(DataFormats.FileDrop))
             {
                 var files = (string[])e.Data.GetData(DataFormats.FileDrop);
@@ -511,7 +838,7 @@ namespace M3U8Tool
 
             RefreshTracks();
             SelectIndices(Enumerable.Range(insertAt, moved.Count));
-            SetStatus("顺序已手动调整（尚未写入设备，记得保存）。");
+            SetStatus("顺序已调整，修改尚未保存。");
         }
 
         // -------------------------------------------------------------- index
@@ -669,14 +996,13 @@ namespace M3U8Tool
                     }
                     if (doc == null)
                     {
-                        doc = PlaylistDoc.Parse("新歌单.m3u8", "#EXTM3U\r\n");
-                        MessageBox.Show(this, "当前没有打开的歌单，已新建一个临时列表「新歌单.m3u8」。\r\n点“保存到设备”即可创建它。", "提示");
+                        CreateDraftPlaylist();
+                        MessageBox.Show(this, "曲目已加入临时歌单「新歌单.m3u8」。\r\n点击“" + btnSaveDev.Text + "”即可保存歌单。", "提示");
                     }
                     doc.Items.AddRange(added);
                     if (chkAutoSort.Checked) doc.Items.Sort(new Rules.PathComparer());
                     RefreshTracks();
-                    SetStatus(string.Format("已上传 {0} 个文件（{1} 首音频 + {2} 个歌词/封面），加入 {3} 首到歌单。记得“保存到设备”。",
-                        plan.Count, audioCount, sideCount, added.Count));
+                    SetStatus(string.Format("已上传 {0} 首音频和 {1} 个歌词或封面文件，歌单修改尚未保存。", audioCount, sideCount));
                 }));
             },
             null);
@@ -745,7 +1071,7 @@ namespace M3U8Tool
                 BeginInvoke((Action)(() =>
                 {
                     if (found.Count == 0) { MessageBox.Show(this, "该文件夹里没有找到可播放的音频文件。", "提示"); return; }
-                    if (doc == null) doc = PlaylistDoc.Parse("新歌单.m3u8", "#EXTM3U\r\n");
+                    if (doc == null) CreateDraftPlaylist();
                     foreach (var p in found)
                     {
                         var it = new TrackItem { Path = p.Replace('/', '\\') };
@@ -755,7 +1081,7 @@ namespace M3U8Tool
                     if (chkAutoSort.Checked) doc.Items.Sort(new Rules.PathComparer());
                     ApplyIndex();
                     RefreshTracks();
-                    SetStatus(string.Format("已添加 {0} 首。记得“保存到设备”。", found.Count));
+                    SetStatus(string.Format("已添加 {0} 首，歌单修改尚未保存。", found.Count));
                 }));
             }, null);
         }
@@ -790,7 +1116,7 @@ namespace M3U8Tool
                     if (MessageBox.Show(this,
                             string.Format("将用 {0} 首曲目替换当前歌单的 {1} 首。\r\n（仅供参考，不会动设备上的歌曲文件）\r\n\r\n继续吗？", found.Count, oldCount),
                             "确认同步", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
-                    if (doc == null) doc = PlaylistDoc.Parse("新歌单.m3u8", "#EXTM3U\r\n");
+                    if (doc == null) CreateDraftPlaylist();
                     doc.Items.Clear();
                     foreach (var p in found)
                     {
@@ -800,26 +1126,57 @@ namespace M3U8Tool
                     }
                     ApplyIndex();
                     RefreshTracks();
-                    SetStatus(string.Format("已从 {0} 同步 {1} 首。记得“保存到设备”。", dir.Length == 0 ? "(根目录)" : dir, found.Count));
+                    SetStatus(string.Format("已从 {0} 同步 {1} 首，歌单修改尚未保存。", dir.Length == 0 ? "(根目录)" : dir, found.Count));
                 }));
             }, null);
         }
 
         // -------------------------------------------------------------- save
+        void CreateDraftPlaylist()
+        {
+            SetPlaylistSelection(null);
+            doc = PlaylistDoc.Parse("新歌单.m3u8", "#EXTM3U\r\n");
+            savedPlaylistText = null;
+        }
+
         void SaveToDevice()
         {
-            if (doc == null || backend == null) return;
+            SavePlaylist(null);
+        }
+
+        void SavePlaylist(Action after)
+        {
+            if (busy || doc == null || backend == null) return;
             string name = doc.Name;
             string text = doc.Serialize();
+            bool isDraft = savedPlaylistText == null;
             RunBg("正在写入 " + name + " …", () =>
             {
-                backend.WriteText(name, text);
+                if (isDraft)
+                {
+                    var existing = new HashSet<string>(backend.List("").Select(e => e.Name), StringComparer.OrdinalIgnoreCase);
+                    string stem = Path.GetFileNameWithoutExtension(name);
+                    string extension = Path.GetExtension(name);
+                    for (int suffix = 2; existing.Contains(name); suffix++)
+                        name = stem + " (" + suffix + ")" + extension;
+                    backend.CreateText(name, text);
+                }
+                else backend.WriteText(name, text);
             },
             () =>
             {
+                savedPlaylistText = text;
+                if (isDraft)
+                {
+                    doc.Name = name;
+                    SetPlaylistList(lstPlaylists.Items.Cast<string>().Concat(new[] { name }), name);
+                    RefreshTracks();
+                }
+                else UpdatePlaylistHeading();
                 SetStatus(string.Format("已保存 {0}（{1} 首）。", name, doc.Items.Count));
-                MessageBox.Show(this, string.Format("已写入{0}：\r\n{1}\r\n共 {2} 首。",
-                    backend.IsRemote ? "设备" : "磁盘", name, doc.Items.Count), "完成", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                if (after != null) after();
+                else MessageBox.Show(this, string.Format("已{0}：\r\n{1}\r\n共 {2} 首。",
+                    btnSaveDev.Text, name, doc.Items.Count), "完成", MessageBoxButtons.OK, MessageBoxIcon.Information);
             });
         }
 
