@@ -16,10 +16,36 @@ static class ReleaseChecks
 
     static void Main()
     {
+        Check("startup check finds a newer stable release", UpdateTag("v2.33.0") == "v2.33.0");
+        Check("startup check handles older and equivalent tags",
+            UpdateTag("v2.31") == null && UpdateTag("v2.32") == null && UpdateTag("v2.32.0.0") == null);
+        Check("startup check ignores draft, prerelease and invalid tags",
+            UpdateTag("v2.33.0", draft: true) == null && UpdateTag("v2.33.0", prerelease: true) == null
+            && UpdateTag("v2.33.0-rc1") == null);
+        using (var invalid = new MemoryStream(Encoding.UTF8.GetBytes("{broken")))
+            Check("startup check tolerates an invalid release response", UpdateChecker.FindNewerVersion(invalid, AppInfo.Version) == null);
+
         string root = Path.Combine(Path.GetTempPath(), "walkman-check-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
         try
         {
+            var uploadFolders = new UploadFolderHistory(root);
+            const string walkman = "walkman\0sd\0Music";
+            const string internalStorage = "walkman\0internal\0Music";
+            Check("upload history distinguishes a missing choice from the Music folder", uploadFolders.Read(walkman) == null);
+            uploadFolders.Remember(walkman, "专辑/Jazz");
+            Check("the last upload folder survives reopening and is scoped to a storage volume",
+                new UploadFolderHistory(root).Read(walkman) == "专辑/Jazz" && uploadFolders.Read(internalStorage) == null);
+            uploadFolders.Remember(walkman, "");
+            Check("the Music folder itself can be remembered", new UploadFolderHistory(root).Read(walkman) == "");
+            string windowsSource = Path.Combine(root, "Downloads", "歌曲");
+            Directory.CreateDirectory(windowsSource);
+            uploadFolders.RememberSourceDirectory(windowsSource);
+            Check("the source directory survives reopening independently of the destination",
+                new UploadFolderHistory(root).ReadSourceDirectory() == windowsSource && uploadFolders.Read(walkman) == "");
+            Directory.Delete(windowsSource);
+            Check("an unavailable source directory uses the file picker default", uploadFolders.ReadSourceDirectory() == null);
+
             var fs = new FsBackend(root);
             string old = "#EXTM3U\r\nold.mp3\r\n";
             fs.CreateText("mix.m3u8", old);
@@ -60,6 +86,11 @@ static class ReleaseChecks
                 && hash.Serialize().Contains(@".\#intro.mp3") && hash.Header.Contains("#comment"));
             Check("dot paths compare consistently", Rules.PathKey(@"album\.\a.mp3") == Rules.PathKey("./album/a.mp3"));
 
+            var playlist = PlaylistDoc.Parse("mix.m3u8", "#EXTM3U\nAlbum/a.mp3\n./Album/a.mp3\n");
+            var batch = new[] { new TrackItem { Path = @"album\a.mp3" }, new TrackItem { Path = @"album\b.mp3" } };
+            Check("adding a folder appends only new paths and preserves existing duplicates",
+                playlist.AddMissingTracks(batch) == 1 && playlist.AddMissingTracks(batch) == 0 && playlist.Items.Count == 3);
+
             string source = Path.Combine(root, "input.mp3");
             File.WriteAllText(source, "first");
             fs.Upload(source, "album", "a.mp3");
@@ -87,6 +118,14 @@ static class ReleaseChecks
             Check("auto-connect recognizes Walkman model names", matches("NW-A306") && matches("SONY WALKMAN") && !matches("Pixel 8"));
         }
         finally { Directory.Delete(root, true); }
+    }
+
+    static string UpdateTag(string tag, bool draft = false, bool prerelease = false)
+    {
+        string json = "{\"tag_name\":\"" + tag + "\",\"draft\":" + (draft ? "true" : "false")
+            + ",\"prerelease\":" + (prerelease ? "true" : "false") + "}";
+        using (var stream = new MemoryStream(Encoding.UTF8.GetBytes(json)))
+            return UpdateChecker.FindNewerVersion(stream, AppInfo.Version);
     }
 
     sealed class CountingInput : Stream

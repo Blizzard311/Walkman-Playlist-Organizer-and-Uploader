@@ -376,6 +376,14 @@ namespace M3U8Tool
         public List<TrackItem> Items = new List<TrackItem>();
         public List<string> Trailer = new List<string>();
 
+        internal int AddMissingTracks(IEnumerable<TrackItem> tracks)
+        {
+            var paths = new HashSet<string>(Items.Select(item => Rules.PathKey(item.Path)), StringComparer.OrdinalIgnoreCase);
+            int before = Items.Count;
+            Items.AddRange(tracks.Where(item => paths.Add(Rules.PathKey(item.Path))));
+            return Items.Count - before;
+        }
+
         public static string Decode(string name, byte[] bytes)
         {
             return Decode(name, bytes, null, null);
@@ -425,9 +433,11 @@ namespace M3U8Tool
                 if (utfMatch != gbkMatch) return gbkMatch ? gbk : unicode;
             }
             if (chooseGbk == null) throw new InvalidDataException("无法确定歌单使用 UTF-8 还是 GBK，请在工具中打开并选择编码。");
-            var samples = unicode.Split('\n').Zip(gbk.Split('\n'), (u, g) => new { Utf = u, Gbk = g })
+            var lineSeparator = new[] { '\n' };
+            var samples = unicode.Split(lineSeparator).Zip(gbk.Split(lineSeparator), (u, g) => new { Utf = u, Gbk = g })
                 .First(pair => pair.Utf != pair.Gbk);
-            return chooseGbk(samples.Utf.TrimEnd('\r'), samples.Gbk.TrimEnd('\r')) ? gbk : unicode;
+            var carriageReturn = new[] { '\r' };
+            return chooseGbk(samples.Utf.TrimEnd(carriageReturn), samples.Gbk.TrimEnd(carriageReturn)) ? gbk : unicode;
         }
 
         static Encoding StrictGbk()
@@ -438,7 +448,7 @@ namespace M3U8Tool
         static IEnumerable<string> TrackPaths(string name, string text)
         {
             return Parse(name, text).Items.Select(item => Rules.PathKey(item.Path))
-                .Where(path => !Path.IsPathRooted(path) && path.IndexOf(':') < 0 && !path.Split('/').Contains(".."));
+                .Where(path => !Path.IsPathRooted(path) && path.IndexOf(':') < 0 && !path.Split(new[] { '/' }).Contains(".."));
         }
 
         public static PlaylistDoc Parse(string name, string text)
@@ -456,14 +466,14 @@ namespace M3U8Tool
             // tracks would be hoisted back up into the header on save.
             bool headerDone = false;
 
-            foreach (var raw in text.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n'))
+            foreach (var raw in text.Replace("\r\n", "\n").Replace('\r', '\n').Split(new[] { '\n' }))
             {
-                string line = raw.TrimEnd();
+                string line = raw.TrimEnd((char[])null);
                 if (line.Length == 0) continue;
 
                 bool hashLine = line.StartsWith("#", StringComparison.Ordinal);
                 bool legacyTrack = hashLine && Rules.IsAudioLike(line) && line.IndexOf(':') < 0
-                    && ((pending.Count > 0 && pending[pending.Count - 1] == Rules.ExtInfFor(line.Split('\\', '/').Last()))
+                    && ((pending.Count > 0 && pending[pending.Count - 1] == Rules.ExtInfFor(line.Split(new[] { '\\', '/' }).Last()))
                         || (fileExists != null && fileExists(line)));
                 if (hashLine && !legacyTrack)
                 {
@@ -550,7 +560,7 @@ namespace M3U8Tool
         {
             string normalized = path.Replace('\\', '/');
             return (normalized.StartsWith("/", StringComparison.Ordinal) ? "/" : "")
-                + string.Join("/", normalized.Split('/').Where(part => part.Length > 0 && part != "."));
+                + string.Join("/", normalized.Split(new[] { '/' }).Where(part => part.Length > 0 && part != "."));
         }
 
         /// <summary>

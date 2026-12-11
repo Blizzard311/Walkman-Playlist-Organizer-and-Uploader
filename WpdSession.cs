@@ -459,19 +459,16 @@ namespace WpdTool
             byte[] previous = ReadAllBytes(existing.Id);
             string backupName = "Walkman-backup-" + Guid.NewGuid().ToString("N") + ".bak";
             CreateFile(previous, parentId, backupName);
-            WpdEntry backup = null;
-            for (int attempt = 0; attempt < 10 && backup == null; attempt++)
-            {
-                if (attempt > 0) System.Threading.Thread.Sleep(300);
-                backup = FindChildSafe(parentId, backupName);
-            }
-            if (backup == null || !previous.SequenceEqual(ReadAllBytes(backup.Id)))
+            WpdEntry backup = WaitForVerifiedFile(parentId, backupName, previous);
+            if (backup == null)
                 throw new IOException("无法验证设备上的备份，原文件未替换：" + existing.Name);
 
             try
             {
                 DeleteObject(existing.Id);
                 CreateFile(bytes, parentId, remoteName);
+                if (WaitForVerifiedFile(parentId, remoteName, bytes) == null)
+                    throw new IOException("未能核对设备上新写入的文件。");
             }
             catch (Exception ex)
             {
@@ -487,6 +484,20 @@ namespace WpdTool
 
             try { DeleteObject(backup.Id); }
             catch (Exception ex) { System.Diagnostics.Trace.TraceWarning(ex.ToString()); }
+        }
+
+        WpdEntry WaitForVerifiedFile(string parentId, string name, byte[] expected)
+        {
+            for (int attempt = 0; attempt < 10; attempt++)
+            {
+                if (attempt > 0) System.Threading.Thread.Sleep(300);
+                var entry = FindChildSafe(parentId, name);
+                if (entry == null || entry.IsFolder) continue;
+
+                try { if (expected.SequenceEqual(ReadAllBytes(entry.Id))) return entry; }
+                catch (COMException) { }
+            }
+            return null;
         }
 
         void CreateFile(byte[] bytes, string parentId, string remoteName)

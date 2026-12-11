@@ -3,6 +3,7 @@
 // upload newly downloaded tracks and re-order them by rule or by hand.
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Linq;
@@ -48,10 +49,12 @@ namespace M3U8Tool
             AppDomain.CurrentDomain.UnhandledException += (s, e) => LogErr(e.ExceptionObject as Exception);
             try
             {
+                bool smoke = args.Length > 0 && args[0] == "--smoke";
+                if (!smoke) PromptForUpdate();
                 var form = new MainForm();
                 // "--smoke" opens the window and closes itself, so an automated
                 // check can prove the UI starts without leaving a stray process.
-                if (args.Length > 0 && args[0] == "--smoke")
+                if (smoke)
                 {
                     var t = new System.Windows.Forms.Timer { Interval = 3000 };
                     t.Tick += (s, e) =>
@@ -67,6 +70,24 @@ namespace M3U8Tool
             }
             catch (Exception ex) { LogErr(ex); MessageBox.Show(ex.Message, "启动失败", MessageBoxButtons.OK, MessageBoxIcon.Error); }
         }
+
+        static void PromptForUpdate()
+        {
+            string latest = UpdateChecker.CheckForUpdate();
+            if (latest == null) return;
+            var choice = MessageBox.Show(
+                "发现新版本 " + latest + "，当前版本为 v" + AppInfo.Version + "。\r\n\r\n要打开 GitHub 发布页吗？",
+                "发现更新", MessageBoxButtons.YesNo, MessageBoxIcon.Information, MessageBoxDefaultButton.Button2);
+            if (choice != DialogResult.Yes) return;
+
+            try { Process.Start(new ProcessStartInfo(UpdateChecker.ReleasesPage) { UseShellExecute = true }); }
+            catch (Exception ex)
+            {
+                LogErr(ex);
+                MessageBox.Show("无法打开浏览器。你可以复制下面的网址访问发布页。\r\n\r\n" + UpdateChecker.ReleasesPage,
+                    "无法打开发布页", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
     }
 
     public class MainForm : Form
@@ -74,6 +95,9 @@ namespace M3U8Tool
         internal const string AppName = "Walkman歌单整理上传工具（M3U8）";
 
         IBackend backend;
+        string uploadFolderKey;
+        readonly UploadFolderHistory uploadFolders = new UploadFolderHistory(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData));
         PlaylistDoc doc;
         string savedPlaylistText;
         PlaylistSnapshot loadedPlaylist;
@@ -509,6 +533,7 @@ namespace M3U8Tool
         void ConnectDevice(bool quiet)
         {
             WpdBackend next = null;
+            string nextUploadFolderKey = null;
             RunBg("正在查找并连接设备…", () =>
             {
                 var devices = WpdSession.FindDevices();
@@ -525,11 +550,13 @@ namespace M3U8Tool
                     Func<List<WpdEntry>, WpdEntry> choose = null;
                     if (!quiet) choose = volumes => ChooseTarget("选择 Walkman 存储卷", volumes, volume => volume.Name);
                     s.Open(pick.Id, "NW-A306", pick.Name, choose);
-                    next = new WpdBackend(s, "Music");
+                    const string musicFolder = "Music";
+                    next = new WpdBackend(s, musicFolder);
+                    nextUploadFolderKey = string.Join("\0", new[] { pick.Id, s.StorageName, musicFolder });
                 }
                 catch { s.Dispose(); throw; }
                 if (backend != null) backend.Dispose();
-            }, () => UseBackend(next), quiet);
+            }, () => UseBackend(next, nextUploadFolderKey), quiet);
         }
 
         internal static bool IsWalkmanName(string name)
@@ -584,9 +611,10 @@ namespace M3U8Tool
             });
         }
 
-        void UseBackend(IBackend next)
+        void UseBackend(IBackend next, string walkmanUploadKey = null)
         {
             backend = next;
+            uploadFolderKey = walkmanUploadKey;
             index.Clear();
             indexReady = false;
             SetPlaylistList(new string[0], null);
@@ -1061,6 +1089,8 @@ namespace M3U8Tool
                 d.Title = "选择要上传到" + (backend != null && backend.IsRemote ? "设备" : "文件夹") + "的歌曲";
                 d.Multiselect = true;
                 d.Filter = "音频文件|*.flac;*.mp3;*.wav;*.m4a;*.ape;*.aac;*.wma;*.dsf;*.dff;*.aif;*.aiff;*.mka|所有文件|*.*";
+                string sourceDirectory = uploadFolders.ReadSourceDirectory();
+                if (sourceDirectory != null) d.InitialDirectory = sourceDirectory;
                 if (d.ShowDialog(this) != DialogResult.OK) return;
                 AddLocalFilesCore(d.FileNames);
             }
@@ -1071,7 +1101,7 @@ namespace M3U8Tool
             if (backend == null) { MessageBox.Show(this, "请先连接设备或打开本地文件夹。"); return; }
             if (files == null || files.Length == 0) return;
 
-            string startDir = "大杂烩2.0";
+            string startDir = "";
             var selList = lvTracks.SelectedIndices.Cast<int>().ToList();
             int sel = selList.Count > 0 ? selList[0] : -1;
             if (doc != null && sel >= 0)
@@ -1080,8 +1110,10 @@ namespace M3U8Tool
                 if (parts.Length > 1) startDir = string.Join("/", parts, 0, parts.Length - 1);
             }
 
+            string key = uploadFolderKey;
             string target;
-            using (var pick = new FolderPickerForm(backend, "选择这些歌曲要放到哪里（" + files.Length + " 个文件）", startDir))
+            using (var pick = new FolderPickerForm(backend, "选择这些歌曲要放到哪里（" + files.Length + " 个文件）",
+                startDir, uploadFolders.Read(key)))
             {
                 if (pick.ShowDialog(this) != DialogResult.OK) return;
                 target = pick.SelectedPath;
@@ -1096,6 +1128,7 @@ namespace M3U8Tool
 
             RunBg("正在上传…", () =>
             {
+                string lastSourceDirectory = null;
                 // ---- work out exactly which files travel together ----
                 // For every audio file we also take its side-cars (same base name:
                 // .lrc lyrics, .jpg/.png covers) so lyrics never arrive orphaned.
@@ -1167,25 +1200,22 @@ namespace M3U8Tool
                         break;
                     }
                     uploadedCount++;
+                    lastSourceDirectory = Path.GetDirectoryName(local);
                     if (!isAudio) continue;
                     var it = new TrackItem { Path = (target.Length == 0 ? remote : target.Replace('/', '\\') + "\\" + remote) };
                     it.Pre.Add(Rules.ExtInfFor(remote));
                     added.Add(it);
                     if (indexReady) index.Add(Rules.PathKey(it.Path));
                 }
+                if (uploadedCount > 0)
+                {
+                    uploadFolders.Remember(key, target);
+                    uploadFolders.RememberSourceDirectory(lastSourceDirectory);
+                }
             },
             () =>
             {
-                if (added.Count > 0)
-                {
-                    if (doc == null) CreateDraftPlaylist();
-                    var paths = new HashSet<string>(doc.Items.Select(item => Rules.PathKey(item.Path)), StringComparer.OrdinalIgnoreCase);
-                    int previousCount = doc.Items.Count;
-                    doc.Items.AddRange(added.Where(item => paths.Add(Rules.PathKey(item.Path))));
-                    if (chkAutoSort.Checked && doc.Items.Count > previousCount) doc.Items.Sort(new Rules.PathComparer());
-                    ApplyIndex();
-                    RefreshTracks();
-                }
+                if (added.Count > 0) AddTracksToPlaylist(added);
                 if (uploadError != null)
                 {
                     string message = string.Format("上传在 {0} 处中断，已上传 {1} 个文件。\r\n{2}",
@@ -1251,27 +1281,34 @@ namespace M3U8Tool
                 if (pick.ShowDialog(this) != DialogResult.OK) return;
                 dir = pick.SelectedPath;
             }
+            var found = new List<string>();
             RunBg("正在扫描 " + (dir.Length == 0 ? "(根目录)" : dir) + " …", () =>
             {
-                var found = new List<string>();
                 CollectAudio(dir, found);
                 found.Sort(Rules.ComparePath);
-                BeginInvoke((Action)(() =>
+            },
+            () =>
+            {
+                if (found.Count == 0) { MessageBox.Show(this, "该文件夹里没有找到可播放的音频文件。", "提示"); return; }
+                int added = AddTracksToPlaylist(found.Select(path =>
                 {
-                    if (found.Count == 0) { MessageBox.Show(this, "该文件夹里没有找到可播放的音频文件。", "提示"); return; }
-                    if (doc == null) CreateDraftPlaylist();
-                    foreach (var p in found)
-                    {
-                        var it = new TrackItem { Path = p.Replace('/', '\\') };
-                        it.Pre.Add(Rules.ExtInfFor(it.FileName));
-                        doc.Items.Add(it);
-                    }
-                    if (chkAutoSort.Checked) doc.Items.Sort(new Rules.PathComparer());
-                    ApplyIndex();
-                    RefreshTracks();
-                    SetStatus(string.Format("已添加 {0} 首，歌单修改尚未保存。", found.Count));
+                    var item = new TrackItem { Path = path.Replace('/', '\\') };
+                    item.Pre.Add(Rules.ExtInfFor(item.FileName));
+                    return item;
                 }));
-            }, null);
+                SetStatus(added == 0 ? "所选文件夹的曲目已在歌单中。"
+                    : string.Format("已添加 {0} 首，歌单修改尚未保存。", added));
+            });
+        }
+
+        int AddTracksToPlaylist(IEnumerable<TrackItem> tracks)
+        {
+            if (doc == null) CreateDraftPlaylist();
+            int added = doc.AddMissingTracks(tracks);
+            if (added > 0 && chkAutoSort.Checked) doc.Items.Sort(new Rules.PathComparer());
+            ApplyIndex();
+            RefreshTracks();
+            return added;
         }
 
         void CollectAudio(string relDir, List<string> found)
@@ -1446,6 +1483,11 @@ namespace M3U8Tool
         const string ROOT_LABEL = "(根目录 - 与歌单同一层)";
 
         public FolderPickerForm(IBackend b, string caption, string startPath)
+            : this(b, caption, startPath, null)
+        {
+        }
+
+        internal FolderPickerForm(IBackend b, string caption, string startPath, string rememberedPath)
         {
             SuspendLayout();
             backend = b;
@@ -1487,8 +1529,8 @@ namespace M3U8Tool
             Load += (s, e) =>
             {
                 Fill(root, true);
-                if (!string.IsNullOrEmpty(startPath)) SelectPath(startPath);
-                else { root.Expand(); tv.SelectedNode = root; UpdatePathLabel(); }
+                if (rememberedPath == null || !SelectPath(rememberedPath, requireExact: true))
+                    SelectPath(startPath ?? "");
             };
             AutoScaleDimensions = new SizeF(96f, 96f);
             AutoScaleMode = AutoScaleMode.Dpi;
@@ -1523,7 +1565,7 @@ namespace M3U8Tool
             finally { Cursor = Cursors.Default; }
         }
 
-        void SelectPath(string path)
+        bool SelectPath(string path, bool requireExact = false)
         {
             var parts = Rules.PathKey(path).Split(new[] { '/' }, StringSplitOptions.RemoveEmptyEntries);
             var cur = root;
@@ -1532,12 +1574,18 @@ namespace M3U8Tool
                 Fill(cur);
                 var next = cur.Nodes.Cast<TreeNode>().FirstOrDefault(child =>
                     string.Equals(child.Text, part, StringComparison.OrdinalIgnoreCase));
-                if (next == null) break;
+                if (next == null)
+                {
+                    if (requireExact) return false;
+                    break;
+                }
                 cur = next;
             }
             tv.SelectedNode = cur;
+            cur.EnsureVisible();
             cur.Expand();
             UpdatePathLabel();
+            return true;
         }
 
         void UpdatePathLabel()
@@ -1554,7 +1602,7 @@ namespace M3U8Tool
             string name = InputForm.Ask(this, "新建文件夹",
                 "在「" + (basePath.Length == 0 ? ROOT_LABEL : basePath) + "」下新建。\r\n可带 / 一次建多层，例如 3/3.5 ：", "");
             if (string.IsNullOrEmpty(name)) return;
-            name = name.Trim().Replace('\\', '/').Trim('/');
+            name = name.Trim().Replace('\\', '/').Trim(new[] { '/' });
             if (name.Length == 0) return;
             string full = basePath.Length == 0 ? name : basePath + "/" + name;
 

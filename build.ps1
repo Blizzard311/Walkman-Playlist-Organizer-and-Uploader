@@ -6,6 +6,16 @@ $csc = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 if (-not (Test-Path $csc)) { $csc = 'C:\Windows\Microsoft.NET\Framework\v4.0.30319\csc.exe' }
 if (-not (Test-Path $csc)) { throw 'csc.exe (.NET Framework 4) not found.' }
 
+# Resolve the Framework assemblies beside csc explicitly so the build cannot
+# pick up a newer runtime's overloads through implicit references.
+$frameworkDir = Split-Path -Parent $csc
+$references = @(
+    foreach ($library in 'mscorlib', 'System', 'System.Core', 'System.Drawing', 'System.Windows.Forms', 'System.Runtime.Serialization', 'System.Xml') {
+        $path = (Resolve-Path -LiteralPath (Join-Path $frameworkDir "$library.dll")).ProviderPath
+        "/r:$path"
+    }
+)
+
 # Windows PowerShell 5.1 / csc treat BOM-less files as ANSI, which would mangle
 # the Chinese UI strings -- so make sure every source file carries a UTF-8 BOM.
 foreach ($f in Get-ChildItem $app -Filter *.cs) {
@@ -31,9 +41,9 @@ $out = Join-Path $app $exeName
 $manifest = Join-Path $app 'app.manifest'
 if (Test-Path $out) { Remove-Item $out -Force }
 
-& $csc /nologo /target:winexe /codepage:65001 /optimize+ /warn:4 `
+& $csc /nologo /noconfig /nostdlib+ /target:winexe /codepage:65001 /optimize+ /warn:4 `
     "/out:$out" "/win32manifest:$manifest" `
-    /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll `
+    $references `
     $src
 
 if ($LASTEXITCODE -ne 0) { throw "compile failed with exit code $LASTEXITCODE" }
