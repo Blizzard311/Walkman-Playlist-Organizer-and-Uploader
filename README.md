@@ -31,5 +31,3 @@ powershell -NoProfile -File .\build.ps1
 ```
 
 构建发布版时传入标签，例如 `powershell -NoProfile -File .\build.ps1 -ReleaseTag v2.32.0`。脚本会核对 EXE 的产品版本和 Windows 文件版本。
-
-USB/MTP 测试需要在 Windows 上连接实体 Walkman。仓库只包含工具源码和构建文件。
