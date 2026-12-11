@@ -11,9 +11,9 @@ using System.Text;
 using System.Windows.Forms;
 using WpdTool;
 
-[assembly: AssemblyVersion("2.1.0.0")]
-[assembly: AssemblyFileVersion("2.1.0.0")]
-[assembly: AssemblyInformationalVersion("2.1")]
+[assembly: AssemblyVersion("2.2.0.0")]
+[assembly: AssemblyFileVersion("2.2.0.0")]
+[assembly: AssemblyInformationalVersion("2.2")]
 [assembly: AssemblyTitle(M3U8Tool.MainForm.AppName)]
 [assembly: AssemblyProduct(M3U8Tool.MainForm.AppName)]
 
@@ -67,10 +67,11 @@ namespace M3U8Tool
         IBackend backend;
         PlaylistDoc doc;
         string savedPlaylistText;
+        string loadedPlaylistText;
         bool updatingPlaylistList;
         bool busy;
         bool closeConfirmed;
-        readonly HashSet<string> index = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> index = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         bool indexReady;
 
         // widgets
@@ -450,6 +451,7 @@ namespace M3U8Tool
             {
                 Exception err = null;
                 try { work(); }
+                catch (OperationCanceledException ex) { err = ex; }
                 catch (Exception ex) { err = ex; Program.LogErr(ex); }
                 try
                 {
@@ -458,6 +460,7 @@ namespace M3U8Tool
                         busy = false;
                         progress.Visible = false;
                         EnableUi(true);
+                        if (err is OperationCanceledException) { SetStatus("操作已取消。"); return; }
                         if (err != null)
                         {
                             SetBackendLabel();
@@ -483,16 +486,54 @@ namespace M3U8Tool
                 var devices = WpdSession.FindDevices();
                 if (devices.Count == 0)
                     throw new Exception("没有找到便携设备。\r\n请确认 Walkman 已用 USB 连接电脑，并且屏幕已解锁。");
-                var pick = devices.FirstOrDefault(d => d.Name.IndexOf("WALKMAN", StringComparison.OrdinalIgnoreCase) >= 0) ?? devices[0];
+                var matches = devices.Where(d => IsWalkmanName(d.Name)).ToList();
+                DeviceInfo pick;
+                if (matches.Count == 1) pick = matches[0];
+                else if (quiet) throw new IOException("请点击「连接 Walkman」并选择设备。");
+                else pick = ChooseTarget("选择要连接的设备", devices, d => d.Name);
                 var s = new WpdSession();
                 try
                 {
-                    s.Open(pick.Id, "NW-A306", pick.Name);
+                    Func<List<WpdEntry>, WpdEntry> choose = null;
+                    if (!quiet) choose = volumes => ChooseTarget("选择 Walkman 存储卷", volumes, volume => volume.Name);
+                    s.Open(pick.Id, "NW-A306", pick.Name, choose);
                     next = new WpdBackend(s, "Music");
                 }
                 catch { s.Dispose(); throw; }
                 if (backend != null) backend.Dispose();
             }, () => UseBackend(next), quiet);
+        }
+
+        internal static bool IsWalkmanName(string name)
+        {
+            return !string.IsNullOrEmpty(name) && (name.IndexOf("WALKMAN", StringComparison.OrdinalIgnoreCase) >= 0
+                || name.StartsWith("NW-", StringComparison.OrdinalIgnoreCase)
+                || name.StartsWith("NWZ-", StringComparison.OrdinalIgnoreCase));
+        }
+
+        T ChooseTarget<T>(string title, List<T> options, Func<T, string> label)
+        {
+            int selected = (int)Invoke((Func<int>)(() =>
+            {
+                using (var dialog = new Form { Text = title, StartPosition = FormStartPosition.CenterParent,
+                    FormBorderStyle = FormBorderStyle.FixedDialog, MinimizeBox = false, MaximizeBox = false,
+                    ClientSize = new Size(380, 86) })
+                {
+                    var list = new ComboBox { Left = 12, Top = 12, Width = 356, DropDownStyle = ComboBoxStyle.DropDownList };
+                    foreach (var option in options) list.Items.Add(label(option) ?? "未知设备");
+                    if (options.Count == 1) list.SelectedIndex = 0;
+                    var ok = new Button { Text = "确定", Left = 208, Top = 48, Width = 76,
+                        Enabled = list.SelectedIndex >= 0, DialogResult = DialogResult.OK };
+                    var cancel = new Button { Text = "取消", Left = 292, Top = 48, Width = 76, DialogResult = DialogResult.Cancel };
+                    list.SelectedIndexChanged += (sender, args) => ok.Enabled = list.SelectedIndex >= 0;
+                    dialog.Controls.AddRange(new Control[] { list, ok, cancel });
+                    dialog.AcceptButton = ok;
+                    dialog.CancelButton = cancel;
+                    return dialog.ShowDialog(this) == DialogResult.OK ? list.SelectedIndex : -1;
+                }
+            }));
+            if (selected < 0) throw new OperationCanceledException();
+            return options[selected];
         }
 
         void OpenLocalFolder()
@@ -531,6 +572,12 @@ namespace M3U8Tool
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
             base.OnFormClosing(e);
+            if (e.CloseReason == CloseReason.UserClosing && busy)
+            {
+                e.Cancel = true;
+                SetStatus("操作正在进行，请在完成后关闭窗口。");
+                return;
+            }
             if (e.Cancel || e.CloseReason != CloseReason.UserClosing || closeConfirmed || !HasUnsavedPlaylist()) return;
 
             e.Cancel = true;
@@ -623,13 +670,16 @@ namespace M3U8Tool
             SetPlaylistDocument(null);
             if (name == null) return;
             PlaylistDoc loaded = null;
+            string original = null;
             RunBg("正在载入 " + name + " …", () =>
             {
-                loaded = PlaylistDoc.Parse(name, backend.ReadText(name));
+                original = backend.ReadText(name);
+                loaded = PlaylistDoc.Parse(name, original, backend.FileExists);
             },
             () =>
             {
                 SetPlaylistDocument(loaded);
+                loadedPlaylistText = original;
                 SetStatus(string.Format("已载入 {0}：{1} 首。", doc.Name, doc.Items.Count));
             });
         }
@@ -637,6 +687,7 @@ namespace M3U8Tool
         void SetPlaylistDocument(PlaylistDoc playlist)
         {
             doc = playlist;
+            loadedPlaylistText = null;
             savedPlaylistText = playlist == null ? null : playlist.Serialize();
             ApplyIndex();
             RefreshTracks();
@@ -702,16 +753,31 @@ namespace M3U8Tool
             lblPlaylistState.ForeColor = unsaved ? Amber : Muted;
         }
 
+        // Serialize playlist mutations across windows and processes using the same library.
+        void WithLibraryLock(Action action)
+        {
+            string key;
+            using (var hash = System.Security.Cryptography.SHA256.Create())
+                key = BitConverter.ToString(hash.ComputeHash(Encoding.UTF8.GetBytes(backend.Label.ToUpperInvariant())));
+            using (var mutex = new System.Threading.Mutex(false, "WalkmanPlaylist-" + key))
+            {
+                try { mutex.WaitOne(); }
+                catch (System.Threading.AbandonedMutexException) { /* This thread now owns the mutex. */ }
+                try { action(); }
+                finally { mutex.ReleaseMutex(); }
+            }
+        }
+
         void NewPlaylist()
         {
             if (backend == null) return;
             string name = AskPlaylistName("新建歌单", "歌单文件名（会自动补上 .m3u8）：", "新歌单");
             if (name == null) return;
-            RunBg("正在创建 " + name + " …", () =>
+            RunBg("正在创建 " + name + " …", () => WithLibraryLock(() =>
             {
                 EnsurePlaylistNameAvailable(name);
                 backend.CreateText(name, "#EXTM3U\r\n");
-            },
+            }),
             () =>
             {
                 SetPlaylistList(lstPlaylists.Items.Cast<string>().Concat(new[] { name }), lstPlaylists.SelectedItem as string);
@@ -726,7 +792,7 @@ namespace M3U8Tool
             string pending = doc != null && doc.Name == name && HasUnsavedPlaylist() ? "\r\n该歌单的未保存修改也会丢弃。" : "";
             if (MessageBox.Show(this, "确定要从" + (backend.IsRemote ? "设备" : "磁盘") + "删除歌单\r\n" + name + " 吗？\r\n（只会删除歌单文件，不会删除歌曲）" + pending,
                     "确认删除", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
-            RunBg("正在删除…", () => backend.DeleteFile(name),
+            RunBg("正在删除…", () => WithLibraryLock(() => backend.DeleteFile(name)),
                 () =>
                 {
                     SetPlaylistList(lstPlaylists.Items.Cast<string>().Where(n => n != name), null);
@@ -749,12 +815,11 @@ namespace M3U8Tool
                     "未改名", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
-            RunBg("正在重命名…", () =>
+            RunBg("正在重命名…", () => WithLibraryLock(() =>
             {
                 EnsurePlaylistNameAvailable(to);
-                backend.CreateText(to, backend.ReadText(name));
-                backend.DeleteFile(name);
-            },
+                backend.RenameFile(name, to);
+            }),
             () =>
             {
                 SetPlaylistList(lstPlaylists.Items.Cast<string>().Select(n => n == name ? to : n), to);
@@ -776,17 +841,21 @@ namespace M3U8Tool
         void MoveSelected(int dir)
         {
             if (doc == null || lvTracks.SelectedIndices.Count == 0) return;
-            var idx = lvTracks.SelectedIndices.Cast<int>().OrderBy(i => i).ToList();
-            var moved = idx.Select(i => doc.Items[i]).ToList();
-            foreach (var i in idx.OrderByDescending(i => i)) doc.Items.RemoveAt(i);
-
-            int insertAt = dir < 0
-                ? Math.Max(0, idx[0] - 1)
-                : Math.Min(doc.Items.Count, idx[idx.Count - 1] - idx.Count + 2);
-
-            doc.Items.InsertRange(insertAt, moved);
+            var selected = new HashSet<int>(lvTracks.SelectedIndices.Cast<int>());
+            var order = selected.OrderBy(i => i).ToList();
+            if (dir > 0) order.Reverse();
+            foreach (int i in order)
+            {
+                int next = i + dir;
+                if (next < 0 || next >= doc.Items.Count || selected.Contains(next)) continue;
+                var item = doc.Items[i];
+                doc.Items[i] = doc.Items[next];
+                doc.Items[next] = item;
+                selected.Remove(i);
+                selected.Add(next);
+            }
             RefreshTracks();
-            SelectIndices(Enumerable.Range(insertAt, moved.Count));
+            SelectIndices(selected);
         }
 
         void MoveToEdge(bool top)
@@ -866,34 +935,33 @@ namespace M3U8Tool
             foreach (var t in doc.Items)
             {
                 if (!indexReady) { t.ExistsState = 0; continue; }
-                t.ExistsState = index.Contains(t.Path.Replace('\\', '/')) ? 1 : 2;
+                t.ExistsState = index.Contains(Rules.PathKey(t.Path)) ? 1 : 2;
             }
         }
 
         void BuildIndex()
         {
             if (backend == null) return;
-            RunBg("正在扫描" + (backend.IsRemote ? "设备" : "磁盘") + "上的文件（首次较慢）…", () =>
-            {
-                index.Clear();
-                WalkIndex("");
-                indexReady = true;
-            },
+            var scanned = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            RunBg("正在扫描" + (backend.IsRemote ? "设备" : "磁盘") + "上的文件（首次较慢）…",
+                () => WalkIndex("", scanned),
             () =>
             {
+                index = scanned;
+                indexReady = true;
                 ApplyIndex();
                 RefreshTracks();
                 SetStatus(string.Format("索引完成：{0} 个文件。", index.Count));
             });
         }
 
-        void WalkIndex(string relDir)
+        void WalkIndex(string relDir, HashSet<string> scanned)
         {
             foreach (var e in backend.List(relDir))
             {
                 string child = relDir.Length == 0 ? e.Name : relDir + "/" + e.Name;
-                if (e.IsFolder) { SetStatus("正在扫描 " + child + " …"); WalkIndex(child); }
-                else index.Add(child);
+                if (e.IsFolder) { SetStatus("正在扫描 " + child + " …"); WalkIndex(child, scanned); }
+                else scanned.Add(Rules.PathKey(child));
             }
         }
 
@@ -974,17 +1042,16 @@ namespace M3U8Tool
                     string myBase = Path.GetFileNameWithoutExtension(f);
                     string myBaseNorm = Rules.NormalizeBase(myBase);
                     string alignedBase = Path.GetFileNameWithoutExtension(aligned);
-                    foreach (var c in filesIn(dir))
+                    var candidates = filesIn(dir).Where(c => Rules.CompanionExt.Contains(Path.GetExtension(c))
+                        && Rules.NormalizeBase(Path.GetFileNameWithoutExtension(c)) == myBaseNorm);
+                    foreach (var group in candidates.GroupBy(c => Path.GetExtension(c), StringComparer.OrdinalIgnoreCase))
                     {
-                        string cext = Rules.Ext(c);
-                        if (!Rules.CompanionExt.Contains(cext)) continue;
-                        // match on the normalised base too, so a lyric named
-                        // "<name>_kgg-dec.lrc" still pairs with "<name>.flac"
-                        string cBase = Path.GetFileNameWithoutExtension(c);
-                        if (!string.Equals(cBase, myBase, StringComparison.OrdinalIgnoreCase)
-                            && Rules.NormalizeBase(cBase) != myBaseNorm) continue;
-                        if (!queued.Add(c)) continue;
-                        plan.Add(new[] { c, alignedBase + cext, "0" });
+                        var exact = group.FirstOrDefault(c => string.Equals(Path.GetFileNameWithoutExtension(c),
+                            myBase, StringComparison.OrdinalIgnoreCase));
+                        if (exact == null && group.Count() > 1)
+                            throw new IOException("找到多个可能匹配的伴随文件，请将需要的文件改为 " + myBase + group.Key);
+                        string companion = exact ?? group.First();
+                        if (queued.Add(companion)) plan.Add(new[] { companion, alignedBase + group.Key, "0" });
                     }
                 }
 
@@ -1000,7 +1067,7 @@ namespace M3U8Tool
                     string local = p[0], remote = p[1];
                     bool isAudio = p[2] == "1";
                     SetStatus(string.Format("正在上传 ({0}/{1})：{2}", uploadedCount + 1, plan.Count, remote));
-                    try { backend.Upload(local, target, remote); }
+                    try { WithLibraryLock(() => backend.Upload(local, target, remote)); }
                     catch (Exception ex)
                     {
                         Program.LogErr(ex);
@@ -1013,7 +1080,7 @@ namespace M3U8Tool
                     var it = new TrackItem { Path = (target.Length == 0 ? remote : target.Replace('/', '\\') + "\\" + remote) };
                     it.Pre.Add(Rules.ExtInfFor(remote));
                     added.Add(it);
-                    if (indexReady) index.Add(it.Path.Replace('\\', '/'));
+                    if (indexReady) index.Add(Rules.PathKey(it.Path));
                 }
             },
             () =>
@@ -1021,9 +1088,9 @@ namespace M3U8Tool
                 if (added.Count > 0)
                 {
                     if (doc == null) CreateDraftPlaylist();
-                    var paths = new HashSet<string>(doc.Items.Select(item => item.Path.Replace('\\', '/')), StringComparer.OrdinalIgnoreCase);
+                    var paths = new HashSet<string>(doc.Items.Select(item => Rules.PathKey(item.Path)), StringComparer.OrdinalIgnoreCase);
                     int previousCount = doc.Items.Count;
-                    doc.Items.AddRange(added.Where(item => paths.Add(item.Path.Replace('\\', '/'))));
+                    doc.Items.AddRange(added.Where(item => paths.Add(Rules.PathKey(item.Path))));
                     if (chkAutoSort.Checked && doc.Items.Count > previousCount) doc.Items.Sort(new Rules.PathComparer());
                     ApplyIndex();
                     RefreshTracks();
@@ -1184,7 +1251,8 @@ namespace M3U8Tool
             string name = doc.Name;
             string text = doc.Serialize();
             bool isDraft = savedPlaylistText == null;
-            RunBg("正在写入 " + name + " …", () =>
+            string expected = loadedPlaylistText;
+            RunBg("正在写入 " + name + " …", () => WithLibraryLock(() =>
             {
                 if (isDraft)
                 {
@@ -1195,11 +1263,17 @@ namespace M3U8Tool
                         name = stem + " (" + suffix + ")" + extension;
                     backend.CreateText(name, text);
                 }
-                else backend.WriteText(name, text);
-            },
+                else
+                {
+                    if (!backend.FileExists(name) || backend.ReadText(name) != expected)
+                        throw new IOException("歌单已被其他窗口或程序修改或移除。当前编辑仍然保留，请先导出副本，再重新载入歌单。");
+                    backend.WriteText(name, text);
+                }
+            }),
             () =>
             {
                 savedPlaylistText = text;
+                loadedPlaylistText = text;
                 if (isDraft)
                 {
                     doc.Name = name;
@@ -1224,7 +1298,7 @@ namespace M3U8Tool
                 if (d.ShowDialog(this) != DialogResult.OK) return;
                 try
                 {
-                    File.WriteAllText(d.FileName, doc.Serialize(), new UTF8Encoding(true));
+                    FsBackend.SaveText(d.FileName, doc.Serialize(), true);
                     SetStatus("已导出到 " + d.FileName);
                 }
                 catch (Exception ex) { Program.LogErr(ex); MessageBox.Show(this, ex.Message, "导出失败"); }

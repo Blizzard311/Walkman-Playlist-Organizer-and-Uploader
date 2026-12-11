@@ -4,7 +4,7 @@
 
 ## 下载与运行
 
-从 [GitHub Releases](https://github.com/Blizzard311/Walkman-playlist-tool/releases/latest) 下载最新版 EXE，在 Windows 上双击运行。
+从 [GitHub Releases](https://github.com/Blizzard311/Walkman-Playlist-Organizer-and-Uploader/releases/latest) 下载最新版 EXE，在 Windows 上双击运行。
 
 ## 主要功能
 

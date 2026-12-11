@@ -4,6 +4,8 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
+using System.Linq;
+using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
 using WpdTool;
 
@@ -24,6 +26,7 @@ namespace M3U8Tool
         void CreateText(string relPath, string text); // fail if the destination already exists
         void WriteText(string relPath, string text); // create or replace
         void Upload(string localFile, string relDir, string remoteName);
+        void RenameFile(string from, string to);
         void DeleteFile(string relPath);
         void CreateDirectory(string relDir);          // no-op if it already exists
         List<string> ListFiles(string relDir);        // names only, for name-alignment checks
@@ -34,9 +37,9 @@ namespace M3U8Tool
     public class FsBackend : IBackend
     {
         readonly string root;
-        public FsBackend(string root) { this.root = root; }
+        public FsBackend(string root) { this.root = Path.GetFullPath(root); }
 
-        public string Label { get { return root + "   (本地文件夹)"; } }
+        public string Label { get { return root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + "   (本地文件夹)"; } }
         public bool IsRemote { get { return false; } }
 
         string Full(string rel)
@@ -49,40 +52,78 @@ namespace M3U8Tool
         {
             var outp = new List<DirEntry>();
             var di = new DirectoryInfo(Full(relDir));
-            if (!di.Exists) return outp;
             foreach (var d in di.GetDirectories()) outp.Add(new DirEntry { Name = d.Name, IsFolder = true });
             foreach (var f in di.GetFiles()) outp.Add(new DirEntry { Name = f.Name, IsFolder = false });
             return outp;
         }
 
         public bool FileExists(string rel) { return File.Exists(Full(rel)); }
-        public string ReadText(string rel) { return File.ReadAllText(Full(rel), Encoding.UTF8); }
+        public string ReadText(string rel) { return PlaylistDoc.Decode(rel, File.ReadAllBytes(Full(rel))); }
 
-        public void CreateText(string rel, string text)
+        public void CreateText(string rel, string text) { SaveText(Full(rel), text, false); }
+        public void WriteText(string rel, string text) { SaveText(Full(rel), text, true); }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern bool MoveFileEx(string source, string destination, uint flags);
+
+        internal static void SaveText(string path, string text, bool replace)
         {
-            string path = Full(rel);
-            string temp = Path.Combine(Path.GetDirectoryName(path), Guid.NewGuid().ToString("N") + ".tmp");
+            string dir = Path.GetDirectoryName(path);
+            Directory.CreateDirectory(dir);
+            string temp = Path.Combine(dir, Guid.NewGuid().ToString("N") + ".tmp");
             try
             {
-                File.WriteAllText(temp, text, new UTF8Encoding(true));
-                File.Move(temp, path);
+                using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    using (var writer = new StreamWriter(stream, new UTF8Encoding(true, true)))
+                    {
+                        writer.Write(text);
+                        writer.Flush();
+                        stream.Flush(true);
+                    }
+                }
+                if (!replace || !File.Exists(path)) File.Move(temp, path);
+                else if (Environment.OSVersion.Platform == PlatformID.Win32NT)
+                {
+                    // A same-volume rename also works on removable FAT/exFAT media.
+                    const uint ReplaceExistingAndWriteThrough = 0x1 | 0x8;
+                    if (!MoveFileEx(temp, path, ReplaceExistingAndWriteThrough))
+                        throw new IOException("无法替换歌单：" + path,
+                            new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error()));
+                }
+                else File.Replace(temp, path, null);
             }
             finally { File.Delete(temp); }
-        }
-
-        public void WriteText(string rel, string text)
-        {
-            string p = Full(rel);
-            Directory.CreateDirectory(Path.GetDirectoryName(p));
-            File.WriteAllText(p, text, new UTF8Encoding(true));
         }
 
         public void Upload(string localFile, string relDir, string remoteName)
         {
             string dir = Full(relDir);
             Directory.CreateDirectory(dir);
-            File.Copy(localFile, Path.Combine(dir, remoteName), true);
+            string dest = Path.Combine(dir, remoteName);
+            using (var source = File.OpenRead(localFile))
+            {
+                if (!File.Exists(dest))
+                {
+                    string temp = Path.Combine(dir, Guid.NewGuid().ToString("N") + ".tmp");
+                    try
+                    {
+                        using (var output = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                            source.CopyTo(output);
+                        try { File.Move(temp, dest); return; }
+                        catch (IOException) { if (!File.Exists(dest)) throw; }
+                        source.Position = 0;
+                    }
+                    finally { File.Delete(temp); }
+                }
+                using (var prior = File.OpenRead(dest))
+                    if (prior.Length != source.Length ||
+                        !Transfer.SameContents(source, buffer => prior.Read(buffer, 0, buffer.Length)))
+                        throw Transfer.NameConflict(remoteName);
+            }
         }
+
+        public void RenameFile(string from, string to) { File.Move(Full(from), Full(to)); }
 
         public void DeleteFile(string rel) { if (File.Exists(Full(rel))) File.Delete(Full(rel)); }
 
@@ -102,6 +143,34 @@ namespace M3U8Tool
         }
 
         public void Dispose() { }
+    }
+
+    internal static class Transfer
+    {
+        internal static IOException NameConflict(string name)
+        {
+            return new IOException("目标已有同名但内容不同的文件：" + name + "。请改名或选择其他文件夹。");
+        }
+
+        internal static bool SameContents(Stream source, Func<byte[], int> readOther)
+        {
+            var left = new byte[64 * 1024];
+            var right = new byte[left.Length];
+            int count;
+            while ((count = readOther(right)) > 0)
+            {
+                int offset = 0;
+                while (offset < count)
+                {
+                    int n = source.Read(left, offset, count - offset);
+                    if (n == 0) return false;
+                    offset += n;
+                }
+                for (int i = 0; i < count; i++)
+                    if (left[i] != right[i]) return false;
+            }
+            return source.ReadByte() == -1;
+        }
     }
 
     // ------------------------------------------------------------------- MTP
@@ -152,7 +221,7 @@ namespace M3U8Tool
         {
             var outp = new List<DirEntry>();
             string id = DirId(relDir);
-            if (id == null) return outp;
+            if (id == null) throw new DirectoryNotFoundException("设备上找不到文件夹：" + relDir);
             foreach (var e in s.Children(id)) outp.Add(new DirEntry { Name = e.Name, IsFolder = e.IsFolder });
             return outp;
         }
@@ -179,6 +248,11 @@ namespace M3U8Tool
             string dir = DirId(relDir);
             if (dir == null) throw new Exception("目标文件夹不存在：" + relDir);
             s.Upload(localFile, dir, remoteName);
+        }
+
+        public void RenameFile(string from, string to)
+        {
+            s.RenameFile(DirId(ParentOf(from)), NameOf(from), NameOf(to));
         }
 
         public void DeleteFile(string relPath)
@@ -252,7 +326,34 @@ namespace M3U8Tool
         public List<TrackItem> Items = new List<TrackItem>();
         public List<string> Trailer = new List<string>();
 
+        public static string Decode(string name, byte[] bytes)
+        {
+            var utf8 = new UTF8Encoding(true, true);
+            Encoding[] encodings = {
+                new UTF32Encoding(false, true, true), new UTF32Encoding(true, true, true),
+                utf8, new UnicodeEncoding(false, true, true), new UnicodeEncoding(true, true, true)
+            };
+            foreach (var encoding in encodings)
+            {
+                var bom = encoding.GetPreamble();
+                if (bytes.Take(bom.Length).SequenceEqual(bom))
+                    return encoding.GetString(bytes, bom.Length, bytes.Length - bom.Length);
+            }
+            try { return utf8.GetString(bytes); }
+            catch (DecoderFallbackException)
+            {
+                if (name.EndsWith(".m3u", StringComparison.OrdinalIgnoreCase))
+                    return Encoding.GetEncoding(936, EncoderFallback.ExceptionFallback, DecoderFallback.ExceptionFallback).GetString(bytes);
+                throw new InvalidDataException("歌单含有无效的 UTF-8 文本，请确认编码：" + name);
+            }
+        }
+
         public static PlaylistDoc Parse(string name, string text)
+        {
+            return Parse(name, text, null);
+        }
+
+        public static PlaylistDoc Parse(string name, string text, Func<string, bool> fileExists)
         {
             var doc = new PlaylistDoc { Name = name };
             var pending = new List<string>();
@@ -267,7 +368,11 @@ namespace M3U8Tool
                 string line = raw.TrimEnd();
                 if (line.Length == 0) continue;
 
-                if (line.StartsWith("#"))
+                bool hashLine = line.StartsWith("#", StringComparison.Ordinal);
+                bool legacyTrack = hashLine && Rules.IsAudioLike(line) && line.IndexOf(':') < 0
+                    && ((pending.Count > 0 && pending[pending.Count - 1] == Rules.ExtInfFor(line.Split('\\', '/').Last()))
+                        || (fileExists != null && fileExists(line)));
+                if (hashLine && !legacyTrack)
                 {
                     if (!headerDone && !line.StartsWith("#EXTINF", StringComparison.OrdinalIgnoreCase))
                     {
@@ -345,6 +450,14 @@ namespace M3U8Tool
         {
             string e = Ext(name);
             return AudioExt.Contains(e) || NotPlayableExt.Contains(e);
+        }
+
+        // Strip current-directory components but preserve rooted and parent-relative paths.
+        public static string PathKey(string path)
+        {
+            string normalized = path.Replace('\\', '/');
+            return (normalized.StartsWith("/", StringComparison.Ordinal) ? "/" : "")
+                + string.Join("/", normalized.Split('/').Where(part => part.Length > 0 && part != "."));
         }
 
         /// <summary>

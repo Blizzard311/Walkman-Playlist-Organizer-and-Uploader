@@ -1,0 +1,96 @@
+using System;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Text;
+using M3U8Tool;
+using WpdTool;
+
+static class ReleaseChecks
+{
+    static void Check(string name, bool passed)
+    {
+        if (!passed) throw new Exception(name);
+        Console.WriteLine("PASS " + name);
+    }
+
+    static void Main()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "walkman-check-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            var fs = new FsBackend(root);
+            string old = "#EXTM3U\r\nold.mp3\r\n";
+            fs.CreateText("mix.m3u8", old);
+            string target = Path.Combine(root, "mix.m3u8");
+            byte[] original = File.ReadAllBytes(target);
+            bool rejected = false;
+            try { fs.WriteText("mix.m3u8", new string('x', 8192) + "\ud800"); }
+            catch (EncoderFallbackException) { rejected = true; }
+            Check("failed save preserves the original bytes", rejected && File.ReadAllBytes(target).SequenceEqual(original));
+            fs.WriteText("mix.m3u8", old.Replace("old.mp3", "new.mp3"));
+            Check("complete save replaces the playlist", fs.ReadText("mix.m3u8").Contains("new.mp3"));
+            fs.RenameFile("mix.m3u8", "renamed.m3u8");
+            Check("rename preserves the playlist", !fs.FileExists("mix.m3u8") && fs.FileExists("renamed.m3u8"));
+
+            var chinese = new byte[] { 0xd6, 0xd0, 0xce, 0xc4, 0x2e, 0x6d, 0x70, 0x33 };
+            Check("GBK M3U path", PlaylistDoc.Decode("old.m3u", chinese) == "\u4e2d\u6587.mp3");
+            var hash = PlaylistDoc.Parse("old.m3u8", "#EXTM3U\n#comment\n#EXTINF:-1,#intro\n#intro.mp3\n");
+            Check("legacy hash track and comment", hash.Items.Single().Path == "#intro.mp3"
+                && hash.Serialize().Contains(@".\#intro.mp3") && hash.Header.Contains("#comment"));
+            Check("dot paths compare consistently", Rules.PathKey(@"album\.\a.mp3") == Rules.PathKey("./album/a.mp3"));
+
+            string source = Path.Combine(root, "input.mp3");
+            File.WriteAllText(source, "first");
+            fs.Upload(source, "album", "a.mp3");
+            fs.Upload(source, "album", "a.mp3");
+            File.WriteAllText(source, "other");
+            rejected = false;
+            try { fs.Upload(source, "album", "a.mp3"); }
+            catch (IOException) { rejected = true; }
+            Check("different recording at the same name is preserved", rejected &&
+                File.ReadAllText(Path.Combine(root, "album", "a.mp3")) == "first");
+
+            var writer = (Action<Stream, uint, Func<byte[], int, int>>)Delegate.CreateDelegate(
+                typeof(Action<Stream, uint, Func<byte[], int, int>>),
+                typeof(WpdSession).GetMethod("WriteStream", BindingFlags.Static | BindingFlags.NonPublic));
+            var input = new CountingInput(2147483648L + 77);
+            long written = 0;
+            writer(input, 128 * 1024, (b, n) => { written += n; return n; });
+            Check("MTP writer streams beyond 2 GiB", written == input.Length && input.LargestBuffer <= 256 * 1024);
+            rejected = false;
+            try { writer(new CountingInput(60000), 0, (b, n) => n - 1); }
+            catch (IOException) { rejected = true; }
+            Check("MTP short write stops the transfer", rejected);
+            var matches = (Func<string, bool>)Delegate.CreateDelegate(typeof(Func<string, bool>),
+                typeof(MainForm).GetMethod("IsWalkmanName", BindingFlags.Static | BindingFlags.NonPublic));
+            Check("auto-connect recognizes Walkman model names", matches("NW-A306") && matches("SONY WALKMAN") && !matches("Pixel 8"));
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    sealed class CountingInput : Stream
+    {
+        readonly long length;
+        long position;
+        public int LargestBuffer;
+        public CountingInput(long size) { length = size; }
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            LargestBuffer = Math.Max(LargestBuffer, buffer.Length);
+            int n = (int)Math.Min(length - position, count);
+            position += n;
+            return n;
+        }
+        public override long Length { get { return length; } }
+        public override long Position { get { return position; } set { throw new NotSupportedException(); } }
+        public override bool CanRead { get { return true; } }
+        public override bool CanWrite { get { return false; } }
+        public override bool CanSeek { get { return false; } }
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) { throw new NotSupportedException(); }
+        public override void SetLength(long size) { throw new NotSupportedException(); }
+        public override void Write(byte[] buffer, int offset, int count) { throw new NotSupportedException(); }
+    }
+}

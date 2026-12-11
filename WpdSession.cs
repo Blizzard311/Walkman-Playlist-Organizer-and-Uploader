@@ -4,6 +4,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using M3U8Tool;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.ComTypes;
 using System.Text;
@@ -84,6 +85,11 @@ namespace WpdTool
         /// <summary>Opens the device and selects the storage volume by name (case-sensitive).</summary>
         public void Open(string deviceId, string storageName, string deviceLabel)
         {
+            Open(deviceId, storageName, deviceLabel, null);
+        }
+
+        public void Open(string deviceId, string storageName, string deviceLabel, Func<List<WpdEntry>, WpdEntry> chooseStorage)
+        {
             DeviceName = deviceLabel ?? "";
             dev = (IPortableDevice)new PortableDevice();
             var ci = (IPortableDeviceValues)new PortableDeviceValues();
@@ -92,7 +98,8 @@ namespace WpdTool
             k = P_CMAJ;  ci.SetUnsignedIntegerValue(ref k, 1);
             k = P_CMIN;  ci.SetUnsignedIntegerValue(ref k, 0);
             k = P_CREV;  ci.SetUnsignedIntegerValue(ref k, 0);
-            dev.Open(deviceId, ci);
+            try { dev.Open(deviceId, ci); }
+            finally { Marshal.ReleaseComObject(ci); }
 
             dev.Content(out content);
             content.Properties(out props);
@@ -101,21 +108,19 @@ namespace WpdTool
             nameCtKeys = (IPortableDeviceKeyCollection)new PortableDeviceKeyCollection();
             k = P_NAME; nameCtKeys.Add(ref k);
             k = P_CT;   nameCtKeys.Add(ref k);
+            k = P_ORIG; nameCtKeys.Add(ref k);
 
             var root = Children(DEVICE_OBJECT_ID);
             if (root.Count == 0) root = Children("");
 
-            StorageId = null;
-            foreach (var e in root)
-            {
-                if (e.Name == storageName) { StorageId = e.Id; StorageName = e.Name; }
-            }
-            if (StorageId == null && root.Count > 0)
-            {
-                StorageId = root[0].Id;
-                StorageName = root[0].Name;
-            }
-            if (StorageId == null) throw new Exception("设备上没有找到可用的存储卷。");
+            var volumes = root.Where(e => e.IsFolder).ToList();
+            if (volumes.Count == 0) throw new IOException("设备上没有找到可用的存储卷。");
+            var volume = volumes.FirstOrDefault(e => string.Equals(e.Name, storageName, StringComparison.OrdinalIgnoreCase));
+            if (volume == null && volumes.Count == 1) volume = volumes[0];
+            if (volume == null && chooseStorage != null) volume = chooseStorage(volumes);
+            if (volume == null) throw new IOException("请点击「连接 Walkman」并选择存储卷。");
+            StorageId = volume.Id;
+            StorageName = volume.Name;
         }
 
         public List<WpdEntry> Children(string parentId)
@@ -161,15 +166,21 @@ namespace WpdTool
                 try { string s; v.GetStringValue(ref k, out s); name = s; } catch { }
                 k = P_CT;
                 try { Guid g = Guid.Empty; v.GetGuidValue(ref k, ref g); ct = g; } catch { }
+                if (ct != CT_FOLDER && ct != CT_FUNCTIONAL)
+                {
+                    k = P_ORIG;
+                    try { string file; v.GetStringValue(ref k, out file); if (!string.IsNullOrEmpty(file)) name = file; }
+                    catch (COMException) { }
+                }
             }
-            catch { }
             finally { if (v != null) Marshal.ReleaseComObject(v); }
+            if (string.IsNullOrEmpty(name)) throw new IOException("无法读取设备中的项目名称，请刷新后重试。");
         }
 
         public WpdEntry FindChild(string parentId, string name)
         {
             foreach (var e in Children(parentId))
-                if (e.Name == name) return e;
+                if (string.Equals(e.Name, name, StringComparison.OrdinalIgnoreCase)) return e;
             return null;
         }
 
@@ -241,9 +252,7 @@ namespace WpdTool
         {
             var e = ResolveFile(relPath);
             if (e == null) throw new Exception("设备上找不到文件：" + relPath);
-            byte[] b = ReadAllBytes(e.Id);
-            int off = (b.Length >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF) ? 3 : 0;
-            return Encoding.UTF8.GetString(b, off, b.Length - off);
+            return PlaylistDoc.Decode(relPath, ReadAllBytes(e.Id));
         }
 
         /// <summary>Reads a Guid-valued property, or Guid.Empty if the device has none.</summary>
@@ -377,10 +386,50 @@ namespace WpdTool
             return true;
         }
 
-        /// <summary>Creates/replaces a file in parentId from a local path.</summary>
+        public void RenameFile(string parentId, string from, string to)
+        {
+            if (FindChild(parentId, to) != null) throw new IOException("设备上已有同名文件：" + to);
+            var entry = FindChild(parentId, from);
+            if (entry == null) throw new FileNotFoundException("找不到原歌单：" + from);
+            var values = (IPortableDeviceValues)new PortableDeviceValues();
+            IPortableDeviceValues results = null;
+            try
+            {
+                // Change the filename on the existing object, keeping its contents and ID.
+                PropKey key = P_ORIG;
+                values.SetStringValue(ref key, to);
+                props.SetValues(entry.Id, values, out results);
+                int hr = 0;
+                results.GetErrorValue(ref key, ref hr);
+                Marshal.ThrowExceptionForHR(hr);
+            }
+            finally
+            {
+                if (results != null) Marshal.ReleaseComObject(results);
+                Marshal.ReleaseComObject(values);
+            }
+        }
+
         public void Upload(string localPath, string parentId, string remoteName)
         {
-            UploadBytes(File.ReadAllBytes(localPath), parentId, remoteName);
+            if (parentId == null) throw new IOException("目标文件夹不存在。");
+            using (var source = File.OpenRead(localPath))
+            {
+                var existing = FindChild(parentId, remoteName);
+                if (existing == null) { CreateFile(source, parentId, remoteName); return; }
+                if (existing.IsFolder) throw Transfer.NameConflict(remoteName);
+                IStream remote = null;
+                PropKey key = P_RESDEF;
+                uint bufferSize = 0;
+                try
+                {
+                    res.GetStream(existing.Id, ref key, STGM_READ, ref bufferSize, out remote);
+                    if (remote == null) throw new IOException("无法核对设备上的文件：" + remoteName);
+                    if (!Transfer.SameContents(source, buffer => StreamRead(remote, buffer)))
+                        throw Transfer.NameConflict(remoteName);
+                }
+                finally { if (remote != null) Marshal.ReleaseComObject(remote); }
+            }
         }
 
         /// <summary>
@@ -437,6 +486,11 @@ namespace WpdTool
 
         void CreateFile(byte[] bytes, string parentId, string remoteName)
         {
+            using (var source = new MemoryStream(bytes, false)) CreateFile(source, parentId, remoteName);
+        }
+
+        void CreateFile(Stream source, string parentId, string remoteName)
+        {
             var vals = (IPortableDeviceValues)new PortableDeviceValues();
             IStream st = null;
             IntPtr written = IntPtr.Zero;
@@ -447,27 +501,25 @@ namespace WpdTool
                 k = P_NAME;   vals.SetStringValue(ref k, remoteName);
                 k = P_ORIG;   vals.SetStringValue(ref k, remoteName);
                 k = P_CT;     Guid g = CT_FILE; vals.SetGuidValue(ref k, ref g);
-                k = P_SIZE;   vals.SetUnsignedLargeIntegerValue(ref k, (ulong)bytes.Length);
+                k = P_SIZE;   vals.SetUnsignedLargeIntegerValue(ref k, (ulong)source.Length);
 
                 uint bufSize = 0; string cookie;
                 content.CreateObjectWithPropertiesAndData(vals, out st, ref bufSize, out cookie);
                 if (st == null) throw new IOException("设备拒绝创建文件：" + remoteName);
 
-                const int ChunkSize = 256 * 1024;
-                var chunk = new byte[Math.Min(ChunkSize, bytes.Length)];
                 written = Marshal.AllocHGlobal(sizeof(int));
-                int off = 0;
-                while (off < bytes.Length)
+                WriteStream(source, bufSize, (chunk, n) =>
                 {
-                    int n = Math.Min(chunk.Length, bytes.Length - off);
-                    Array.Copy(bytes, off, chunk, 0, n);
                     Marshal.WriteInt32(written, 0);
                     st.Write(chunk, n, written);
-                    if (Marshal.ReadInt32(written) != n)
-                        throw new IOException("设备未能写入完整文件：" + remoteName);
-                    off += n;
-                }
+                    return Marshal.ReadInt32(written);
+                });
                 st.Commit(0);
+            }
+            catch
+            {
+                if (st != null) { try { st.Revert(); } catch (COMException) { } }
+                throw;
             }
             finally
             {
@@ -475,6 +527,21 @@ namespace WpdTool
                 if (st != null) Marshal.ReleaseComObject(st);
                 Marshal.ReleaseComObject(vals);
             }
+        }
+
+        internal static void WriteStream(Stream source, uint optimalSize, Func<byte[], int, int> write)
+        {
+            const uint limit = 256 * 1024;
+            var buffer = new byte[optimalSize == 0 ? limit : Math.Min(optimalSize, limit)];
+            long expected = source.Length - source.Position;
+            long total = 0;
+            int count;
+            while ((count = source.Read(buffer, 0, buffer.Length)) > 0)
+            {
+                if (write(buffer, count) != count) throw new IOException("设备未能写入完整文件。");
+                total += count;
+            }
+            if (total != expected) throw new IOException("传输期间源文件大小发生变化。");
         }
 
         public void Dispose()
