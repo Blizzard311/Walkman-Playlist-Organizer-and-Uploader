@@ -26,10 +26,11 @@ if (Test-Path $nameFile) {
 
 $src = @(Get-ChildItem $app -Filter *.cs | Select-Object -ExpandProperty FullName)
 $out = Join-Path $app $exeName
+$manifest = Join-Path $app 'app.manifest'
 if (Test-Path $out) { Remove-Item $out -Force }
 
 & $csc /nologo /target:winexe /codepage:65001 /optimize+ /warn:4 `
-    "/out:$out" `
+    "/out:$out" "/win32manifest:$manifest" `
     /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll `
     $src
 

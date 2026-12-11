@@ -99,12 +99,12 @@ namespace M3U8Tool
 
         public MainForm()
         {
+            SuspendLayout();
             Text = AppName;
             Width = 1320;
             Height = 830;
             MinimumSize = new Size(990, 625);
             StartPosition = FormStartPosition.CenterScreen;
-            AutoScaleMode = AutoScaleMode.Dpi;
             var fonts = FontFamily.Families.Select(f => f.Name).ToList();
             string family = new[] { "Microsoft YaHei UI", "Noto Sans CJK SC" }.FirstOrDefault(fonts.Contains)
                 ?? SystemFonts.MessageBoxFont.Name;
@@ -123,7 +123,7 @@ namespace M3U8Tool
                 Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Padding = new Padding(22, 18, 22, 16),
                 Margin = Padding.Empty
             };
-            workspace.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 270));
+            workspace.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 302));
             workspace.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             workspace.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             workspace.Controls.Add(BuildPlaylistPane(), 0, 0);
@@ -144,10 +144,22 @@ namespace M3U8Tool
             shell.Controls.Add(status, 0, 2);
             Controls.Add(shell);
 
-            // Try to connect automatically when a Walkman is already plugged in.
-            Load += (s, e) => BeginInvoke((Action)(() => ConnectDevice(true)));
+            Load += (s, e) =>
+            {
+                var workArea = Screen.FromControl(this).WorkingArea;
+                Size = new Size(Math.Min(Width, workArea.Width), Math.Min(Height, workArea.Height));
+                var dpi = CurrentAutoScaleDimensions;
+                lstPlaylists.ItemHeight = (int)Math.Round(34 * dpi.Height / 96);
+                lvTracks.Columns[0].Width = (int)Math.Round(48 * dpi.Width / 96);
+                lvTracks.Columns[3].Width = (int)Math.Round(86 * dpi.Width / 96);
+                FitTrackColumns();
+                BeginInvoke((Action)(() => ConnectDevice(true)));
+            };
             UpdatePlaylistHeading();
             EnableUi(false);
+            AutoScaleDimensions = new SizeF(96f, 96f);
+            AutoScaleMode = AutoScaleMode.Dpi;
+            ResumeLayout(true);
         }
 
         Control BuildConnectionHeader()
@@ -199,7 +211,7 @@ namespace M3U8Tool
             lstPlaylists = new ListBox
             {
                 Dock = DockStyle.Fill, IntegralHeight = false, BorderStyle = BorderStyle.None,
-                DrawMode = DrawMode.OwnerDrawFixed, ItemHeight = Math.Max(34, Font.Height + 12),
+                DrawMode = DrawMode.OwnerDrawFixed, ItemHeight = 34,
                 BackColor = Color.White, ForeColor = Ink, Margin = new Padding(0, 0, 0, 8)
             };
             lstPlaylists.DrawItem += DrawPlaylistItem;
@@ -207,9 +219,9 @@ namespace M3U8Tool
 
             btnNewPl = MkButton("新建歌单", 107, Blue);
             btnRefresh = MkButton("刷新歌单", 105);
-            btnDelPl = MkButton("删除歌单", 78);
-            btnRenPl = MkButton("重命名", 62);
-            btnLoadPl = MkButton("重新载入", 74);
+            btnDelPl = MkButton("删除歌单", 84);
+            btnRenPl = MkButton("重命名", 64);
+            btnLoadPl = MkButton("重新载入", 90);
             btnNewPl.Click += (s, e) => NewPlaylist();
             btnRefresh.Click += (s, e) => RefreshPlaylists();
             btnDelPl.Click += (s, e) => DeletePlaylist();
@@ -390,8 +402,8 @@ namespace M3U8Tool
 
         void FitTrackColumns()
         {
-            int width = Math.Max(400, lvTracks.ClientSize.Width - SystemInformation.VerticalScrollBarWidth - 2);
-            int details = width - lvTracks.Columns[0].Width - lvTracks.Columns[3].Width;
+            int width = lvTracks.ClientSize.Width - SystemInformation.VerticalScrollBarWidth - 2;
+            int details = Math.Max(0, width - lvTracks.Columns[0].Width - lvTracks.Columns[3].Width);
             lvTracks.Columns[1].Width = details * 46 / 100;
             lvTracks.Columns[2].Width = details - lvTracks.Columns[1].Width;
         }
@@ -415,12 +427,18 @@ namespace M3U8Tool
 
         void EnableUi(bool on)
         {
-            foreach (var c in new Control[] { lstPlaylists, btnNewPl, btnDelPl, btnRenPl, btnLoadPl, btnSync,
-                btnAddLocal, btnAddRemote, btnDelTrack, btnUp, btnDown, btnMore, chkAutoSort, chkCompanions, lvTracks,
-                btnConnect, btnOpenFolder, btnRefresh })
-                c.Enabled = on;
-            btnSaveDev.Enabled = on && doc != null;
-            menuExport.Enabled = on && doc != null;
+            btnConnect.Enabled = btnOpenFolder.Enabled = on;
+            foreach (var c in new Control[] { lstPlaylists, btnNewPl, btnSync, btnAddLocal, btnAddRemote,
+                btnDelTrack, btnUp, btnDown, btnMore, chkAutoSort, chkCompanions, lvTracks, btnRefresh })
+                c.Enabled = on && backend != null;
+            UpdatePlaylistActions(on);
+        }
+
+        void UpdatePlaylistActions(bool on)
+        {
+            bool hasSelection = on && lstPlaylists.SelectedItem != null;
+            btnRenPl.Enabled = btnDelPl.Enabled = btnLoadPl.Enabled = hasSelection;
+            btnSaveDev.Enabled = menuExport.Enabled = on && doc != null;
         }
 
         void SetBackendLabel()
@@ -519,6 +537,7 @@ namespace M3U8Tool
                     FormBorderStyle = FormBorderStyle.FixedDialog, MinimizeBox = false, MaximizeBox = false,
                     ClientSize = new Size(380, 86) })
                 {
+                    dialog.SuspendLayout();
                     var list = new ComboBox { Left = 12, Top = 12, Width = 356, DropDownStyle = ComboBoxStyle.DropDownList };
                     foreach (var option in options) list.Items.Add(label(option) ?? "未知设备");
                     if (options.Count == 1) list.SelectedIndex = 0;
@@ -529,6 +548,9 @@ namespace M3U8Tool
                     dialog.Controls.AddRange(new Control[] { list, ok, cancel });
                     dialog.AcceptButton = ok;
                     dialog.CancelButton = cancel;
+                    dialog.AutoScaleDimensions = new SizeF(96f, 96f);
+                    dialog.AutoScaleMode = AutoScaleMode.Dpi;
+                    dialog.ResumeLayout(true);
                     return dialog.ShowDialog(this) == DialogResult.OK ? list.SelectedIndex : -1;
                 }
             }));
@@ -604,12 +626,8 @@ namespace M3U8Tool
         {
             if (busy || updatingPlaylistList) return;
             string selected = lstPlaylists.SelectedItem as string;
-            if (HasUnsavedPlaylist()) SetPlaylistSelection(savedPlaylistText == null ? null : doc.Name);
-            ConfirmPlaylistChange(() =>
-            {
-                SetPlaylistSelection(selected);
-                LoadSelectedPlaylist();
-            });
+            SetPlaylistSelection(savedPlaylistText == null ? null : doc.Name);
+            ConfirmPlaylistChange(() => LoadPlaylist(selected));
         }
 
         void SetPlaylistSelection(string selected)
@@ -655,7 +673,12 @@ namespace M3U8Tool
                 {
                     // A removed file becomes a draft so saving cannot overwrite
                     // a different playlist that later takes the same name.
-                    if (lstPlaylists.SelectedItem == null) savedPlaylistText = null;
+                    if (lstPlaylists.SelectedItem == null)
+                    {
+                        savedPlaylistText = null;
+                        loadedPlaylist = null;
+                        UpdatePlaylistActions(true);
+                    }
                     UpdatePlaylistHeading();
                     return;
                 }
@@ -665,10 +688,18 @@ namespace M3U8Tool
 
         void LoadSelectedPlaylist()
         {
+            LoadPlaylist(lstPlaylists.SelectedItem as string);
+        }
+
+        void LoadPlaylist(string name)
+        {
             if (busy || backend == null) return;
-            string name = lstPlaylists.SelectedItem as string;
-            SetPlaylistDocument(null);
-            if (name == null) return;
+            if (name == null)
+            {
+                SetPlaylistSelection(null);
+                SetPlaylistDocument(null);
+                return;
+            }
             PlaylistDoc loaded = null;
             PlaylistSnapshot original = null;
             RunBg("正在载入 " + name + " …", () =>
@@ -681,6 +712,7 @@ namespace M3U8Tool
             },
             () =>
             {
+                SetPlaylistSelection(name);
                 SetPlaylistDocument(loaded);
                 loadedPlaylist = original;
                 SetStatus(string.Format("已载入 {0}：{1} 首。", doc.Name, doc.Items.Count));
@@ -723,8 +755,7 @@ namespace M3U8Tool
 
         void RefreshTracks()
         {
-            btnSaveDev.Enabled = !busy && doc != null;
-            menuExport.Enabled = !busy && doc != null;
+            UpdatePlaylistActions(!busy);
             lvTracks.BeginUpdate();
             lvTracks.Items.Clear();
             if (doc != null)
@@ -1247,7 +1278,7 @@ namespace M3U8Tool
         {
             if (backend == null) return;
             string dir;
-            using (var pick = new FolderPickerForm(backend, "用这个文件夹里的全部曲目替换当前歌单内容", "大杂烩2.0"))
+            using (var pick = new FolderPickerForm(backend, "用这个文件夹里的全部曲目替换当前歌单内容", ""))
             {
                 if (pick.ShowDialog(this) != DialogResult.OK) return;
                 dir = pick.SelectedPath;
@@ -1348,7 +1379,8 @@ namespace M3U8Tool
             using (var d = new SaveFileDialog())
             {
                 d.FileName = doc.Name;
-                d.Filter = "M3U8 播放列表|*.m3u8";
+                d.Filter = "M3U8 播放列表|*.m3u8|M3U 播放列表|*.m3u";
+                d.FilterIndex = doc.Name.EndsWith(".m3u", StringComparison.OrdinalIgnoreCase) ? 2 : 1;
                 if (d.ShowDialog(this) != DialogResult.OK) return;
                 try
                 {
@@ -1368,17 +1400,21 @@ namespace M3U8Tool
         {
             using (var f = new InputForm())
             {
+                f.SuspendLayout();
                 f.Text = title;
-                f.Width = 460; f.Height = 160;
+                f.ClientSize = new Size(448, 136);
                 f.StartPosition = FormStartPosition.CenterParent;
                 f.FormBorderStyle = FormBorderStyle.FixedDialog;
                 f.MinimizeBox = false; f.MaximizeBox = false;
-                var l = new Label { Text = prompt, Left = 14, Top = 14, Width = 420, AutoSize = false };
-                f.tb = new TextBox { Left = 14, Top = 40, Width = 420, Text = def };
-                var ok = new Button { Text = "确定", Left = 268, Top = 74, Width = 78, DialogResult = DialogResult.OK };
-                var cancel = new Button { Text = "取消", Left = 356, Top = 74, Width = 78, DialogResult = DialogResult.Cancel };
+                var l = new Label { Text = prompt, Left = 14, Top = 12, Width = 420, Height = 50 };
+                f.tb = new TextBox { Left = 14, Top = 64, Width = 420, Text = def };
+                var ok = new Button { Text = "确定", Left = 268, Top = 98, Width = 78, DialogResult = DialogResult.OK };
+                var cancel = new Button { Text = "取消", Left = 356, Top = 98, Width = 78, DialogResult = DialogResult.Cancel };
                 f.Controls.AddRange(new Control[] { l, f.tb, ok, cancel });
                 f.AcceptButton = ok; f.CancelButton = cancel;
+                f.AutoScaleDimensions = new SizeF(96f, 96f);
+                f.AutoScaleMode = AutoScaleMode.Dpi;
+                f.ResumeLayout(true);
                 return f.ShowDialog(owner) == DialogResult.OK ? f.tb.Text : null;
             }
         }
@@ -1401,6 +1437,7 @@ namespace M3U8Tool
 
         public FolderPickerForm(IBackend b, string caption, string startPath)
         {
+            SuspendLayout();
             backend = b;
             this.caption = caption;
             Text = caption;
@@ -1443,6 +1480,9 @@ namespace M3U8Tool
                 if (!string.IsNullOrEmpty(startPath)) SelectPath(startPath);
                 else { root.Expand(); tv.SelectedNode = root; UpdatePathLabel(); }
             };
+            AutoScaleDimensions = new SizeF(96f, 96f);
+            AutoScaleMode = AutoScaleMode.Dpi;
+            ResumeLayout(true);
         }
 
         TreeNode NodeOrRoot() { return tv.SelectedNode ?? root; }

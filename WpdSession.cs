@@ -50,7 +50,7 @@ namespace WpdTool
         static readonly PropKey P_RESDEF = new PropKey("E81E79BE-34F0-41BF-B53F-F1A06AE87842", 0);
 
         static readonly Guid CT_FOLDER     = new Guid("27E2E392-A111-48E0-AB0C-E17705A05F85");
-        static readonly Guid CT_FUNCTIONAL = new Guid("99ED0160-17FF-4C44-9D98-1D7A7781E4B9");
+        static readonly Guid CT_FUNCTIONAL = new Guid("99ED0160-17FF-4C44-9D98-1D7A6F941921");
         static readonly Guid CT_FILE       = new Guid("0085E0A6-8D34-45D7-BC5C-447E59C73D48");
 
         // GetStream's dwMode takes STGM flags, NOT Win32 GENERIC_* access rights.
