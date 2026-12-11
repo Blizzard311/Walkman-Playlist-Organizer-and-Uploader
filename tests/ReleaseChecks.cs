@@ -36,6 +36,25 @@ static class ReleaseChecks
 
             var chinese = new byte[] { 0xd6, 0xd0, 0xce, 0xc4, 0x2e, 0x6d, 0x70, 0x33 };
             Check("GBK M3U path", PlaylistDoc.Decode("old.m3u", chinese) == "\u4e2d\u6587.mp3");
+            var ambiguous = new byte[] { 0xd0, 0xa1, 0x2e, 0x6d, 0x70, 0x33 };
+            Check("GBK candidate matches an existing Chinese track",
+                PlaylistDoc.Decode("old.m3u", ambiguous, path => path == "\u5c0f.mp3", null) == "\u5c0f.mp3");
+            Check("UTF-8 candidate matches an existing Cyrillic track",
+                PlaylistDoc.Decode("old.m3u", ambiguous, path => path == "\u0421.mp3", null) == "\u0421.mp3");
+            Check("unresolved encoding offers a preview of both readings",
+                PlaylistDoc.Decode("old.m3u", ambiguous, path => false, (utf, gbk) =>
+                    utf == "\u0421.mp3" && gbk == "\u5c0f.mp3") == "\u5c0f.mp3");
+            Check("explicit UTF-8 M3U8 takes precedence",
+                PlaylistDoc.Decode("mix.m3u8", ambiguous, path => true, null) == "\u0421.mp3");
+            Check("encoded M3U can be reopened without guessing",
+                PlaylistDoc.Decode("old.m3u", PlaylistDoc.Encode("\u5c0f.mp3")) == "\u5c0f.mp3");
+            var loaded = fs.ReadPlaylist("renamed.m3u8");
+            Check("unchanged playlist retains its revision", loaded.Matches(fs.ReadPlaylist("renamed.m3u8")));
+            fs.RenameFile("renamed.m3u8", "archive.m3u8");
+            fs.CreateText("renamed.m3u8", fs.ReadText("archive.m3u8"));
+            if (Environment.OSVersion.Platform == PlatformID.Win32NT)
+                Check("different Windows file with identical bytes has a different identity",
+                    !loaded.Matches(fs.ReadPlaylist("renamed.m3u8")));
             var hash = PlaylistDoc.Parse("old.m3u8", "#EXTM3U\n#comment\n#EXTINF:-1,#intro\n#intro.mp3\n");
             Check("legacy hash track and comment", hash.Items.Single().Path == "#intro.mp3"
                 && hash.Serialize().Contains(@".\#intro.mp3") && hash.Header.Contains("#comment"));

@@ -250,9 +250,14 @@ namespace WpdTool
 
         public string ReadTextFile(string relPath)
         {
+            return PlaylistDoc.Decode(relPath, ReadPlaylistFile(relPath).Bytes);
+        }
+
+        public PlaylistSnapshot ReadPlaylistFile(string relPath)
+        {
             var e = ResolveFile(relPath);
-            if (e == null) throw new Exception("设备上找不到文件：" + relPath);
-            return PlaylistDoc.Decode(relPath, ReadAllBytes(e.Id));
+            if (e == null || e.IsFolder) throw new FileNotFoundException("设备上找不到文件：" + relPath);
+            return new PlaylistSnapshot(e.Id, ReadAllBytes(e.Id));
         }
 
         /// <summary>Reads a Guid-valued property, or Guid.Empty if the device has none.</summary>

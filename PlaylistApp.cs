@@ -11,9 +11,9 @@ using System.Text;
 using System.Windows.Forms;
 using WpdTool;
 
-[assembly: AssemblyVersion("2.2.0.0")]
-[assembly: AssemblyFileVersion("2.2.0.0")]
-[assembly: AssemblyInformationalVersion("2.2")]
+[assembly: AssemblyVersion("2.3.0.0")]
+[assembly: AssemblyFileVersion("2.3.0.0")]
+[assembly: AssemblyInformationalVersion("2.3")]
 [assembly: AssemblyTitle(M3U8Tool.MainForm.AppName)]
 [assembly: AssemblyProduct(M3U8Tool.MainForm.AppName)]
 
@@ -67,7 +67,7 @@ namespace M3U8Tool
         IBackend backend;
         PlaylistDoc doc;
         string savedPlaylistText;
-        string loadedPlaylistText;
+        PlaylistSnapshot loadedPlaylist;
         bool updatingPlaylistList;
         bool busy;
         bool closeConfirmed;
@@ -670,16 +670,19 @@ namespace M3U8Tool
             SetPlaylistDocument(null);
             if (name == null) return;
             PlaylistDoc loaded = null;
-            string original = null;
+            PlaylistSnapshot original = null;
             RunBg("正在载入 " + name + " …", () =>
             {
-                original = backend.ReadText(name);
-                loaded = PlaylistDoc.Parse(name, original, backend.FileExists);
+                original = backend.ReadPlaylist(name);
+                string text = PlaylistDoc.Decode(name, original.Bytes, backend.FileExists, (utf, gbk) =>
+                    ChooseTarget("选择歌单编码 · " + name, new List<bool> { false, true },
+                        useGbk => useGbk ? "GBK · " + gbk : "UTF-8 · " + utf));
+                loaded = PlaylistDoc.Parse(name, text, backend.FileExists);
             },
             () =>
             {
                 SetPlaylistDocument(loaded);
-                loadedPlaylistText = original;
+                loadedPlaylist = original;
                 SetStatus(string.Format("已载入 {0}：{1} 首。", doc.Name, doc.Items.Count));
             });
         }
@@ -687,7 +690,7 @@ namespace M3U8Tool
         void SetPlaylistDocument(PlaylistDoc playlist)
         {
             doc = playlist;
-            loadedPlaylistText = null;
+            loadedPlaylist = null;
             savedPlaylistText = playlist == null ? null : playlist.Serialize();
             ApplyIndex();
             RefreshTracks();
@@ -768,20 +771,54 @@ namespace M3U8Tool
             }
         }
 
+        void RequireCurrentPlaylist(string name, PlaylistSnapshot expected)
+        {
+            if (expected == null || !backend.FileExists(name) || !expected.Matches(backend.ReadPlaylist(name)))
+                throw new IOException("歌单已变更或当前版本无法核实。请重新载入后再操作。如需保留当前编辑，请先导出副本。");
+        }
+
+        PlaylistSnapshot ReadBack(string name, byte[] expected)
+        {
+            // The mutation has committed. If a disconnect prevents verification,
+            // keep the displayed document but require a reload before further writes.
+            try
+            {
+                var current = backend.ReadPlaylist(name);
+                if (current.Bytes.SequenceEqual(expected)) return current;
+            }
+            catch (Exception ex) { Program.LogErr(ex); }
+            return null;
+        }
+
+        const string ReloadNotice = "未能核对写入后的歌单，请重新载入。";
+
         void NewPlaylist()
         {
             if (backend == null) return;
             string name = AskPlaylistName("新建歌单", "歌单文件名（会自动补上 .m3u8）：", "新歌单");
             if (name == null) return;
+            if (HasUnsavedPlaylist())
+                RunBg("正在检查歌单名称…", () => EnsurePlaylistNameAvailable(name),
+                    () => ConfirmPlaylistChange(() => CreatePlaylist(name)));
+            else CreatePlaylist(name);
+        }
+
+        void CreatePlaylist(string name)
+        {
+            const string empty = "#EXTM3U\r\n";
+            PlaylistSnapshot created = null;
             RunBg("正在创建 " + name + " …", () => WithLibraryLock(() =>
             {
                 EnsurePlaylistNameAvailable(name);
-                backend.CreateText(name, "#EXTM3U\r\n");
+                backend.CreateText(name, empty);
+                created = ReadBack(name, PlaylistDoc.Encode(empty));
             }),
             () =>
             {
-                SetPlaylistList(lstPlaylists.Items.Cast<string>().Concat(new[] { name }), lstPlaylists.SelectedItem as string);
-                SetStatus("已创建：" + name);
+                SetPlaylistList(lstPlaylists.Items.Cast<string>().Concat(new[] { name }), name);
+                SetPlaylistDocument(PlaylistDoc.Parse(name, empty));
+                loadedPlaylist = created;
+                SetStatus("已创建：" + name + (created == null ? "。" + ReloadNotice : ""));
             });
         }
 
@@ -792,7 +829,12 @@ namespace M3U8Tool
             string pending = doc != null && doc.Name == name && HasUnsavedPlaylist() ? "\r\n该歌单的未保存修改也会丢弃。" : "";
             if (MessageBox.Show(this, "确定要从" + (backend.IsRemote ? "设备" : "磁盘") + "删除歌单\r\n" + name + " 吗？\r\n（只会删除歌单文件，不会删除歌曲）" + pending,
                     "确认删除", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
-            RunBg("正在删除…", () => WithLibraryLock(() => backend.DeleteFile(name)),
+            var expected = loadedPlaylist;
+            RunBg("正在删除…", () => WithLibraryLock(() =>
+                {
+                    RequireCurrentPlaylist(name, expected);
+                    backend.DeleteFile(name);
+                }),
                 () =>
                 {
                     SetPlaylistList(lstPlaylists.Items.Cast<string>().Where(n => n != name), null);
@@ -815,16 +857,21 @@ namespace M3U8Tool
                     "未改名", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
+            var expected = loadedPlaylist;
+            PlaylistSnapshot renamed = null;
             RunBg("正在重命名…", () => WithLibraryLock(() =>
             {
+                RequireCurrentPlaylist(name, expected);
                 EnsurePlaylistNameAvailable(to);
                 backend.RenameFile(name, to);
+                renamed = ReadBack(to, expected.Bytes);
             }),
             () =>
             {
                 SetPlaylistList(lstPlaylists.Items.Cast<string>().Select(n => n == name ? to : n), to);
                 if (doc != null) { doc.Name = to; RefreshTracks(); }
-                SetStatus("已重命名为：" + to);
+                loadedPlaylist = renamed;
+                SetStatus("已重命名为：" + to + (renamed == null ? "。" + ReloadNotice : ""));
             });
         }
 
@@ -1022,9 +1069,12 @@ namespace M3U8Tool
                     return got;
                 };
 
+                var missing = files.Where(f => !File.Exists(f)).ToArray();
+                if (missing.Length > 0)
+                    throw new IOException("本批次尚未上传。以下源文件已移走或无法读取：\r\n" + string.Join("\r\n", missing));
+
                 foreach (var f in files)
                 {
-                    if (!File.Exists(f)) continue;
                     string plain = Path.GetFileName(f);
                     string ext = Rules.Ext(plain);
                     bool isAudio = Rules.IsAudio(plain) && !Rules.NotPlayableExt.Contains(ext);
@@ -1132,27 +1182,23 @@ namespace M3U8Tool
 
         string AlignName(string relDir, string plainName)
         {
-            try
-            {
-                string ext = Rules.Ext(plainName);
-                string myNorm = Rules.NormalizeBase(Path.GetFileNameWithoutExtension(plainName));
-                if (myNorm.Length == 0) return plainName;
-                foreach (var e in CachedList(relDir))
-                {
-                    if (e.IsFolder) continue;
-                    string eExt = Rules.Ext(e.Name);
-                    if (eExt.Equals(ext, StringComparison.OrdinalIgnoreCase)) continue;
-                    // IsAudioLike, not IsAudio: an .ogg/.opus twin must still be able
-                    // to lend its base name, otherwise replacing an unplayable ogg
-                    // with a playable flac would silently leave a duplicate behind.
-                    if (!Rules.IsAudioLike(e.Name) && !eExt.Equals(".lrc", StringComparison.OrdinalIgnoreCase)
-                        && !eExt.Equals(".jpg", StringComparison.OrdinalIgnoreCase) && !eExt.Equals(".png", StringComparison.OrdinalIgnoreCase)) continue;
-                    if (Rules.NormalizeBase(Path.GetFileNameWithoutExtension(e.Name)) == myNorm)
-                        return Path.GetFileNameWithoutExtension(e.Name) + ext;
-                }
-            }
-            catch (Exception ex) { Program.LogErr(ex); }
-            return plainName;
+            var entries = CachedList(relDir);
+            var exact = entries.FirstOrDefault(e => string.Equals(e.Name, plainName, StringComparison.OrdinalIgnoreCase));
+            if (exact != null) return exact.Name;
+
+            string ext = Rules.Ext(plainName);
+            string stem = Path.GetFileNameWithoutExtension(plainName);
+            string normalized = Rules.NormalizeBase(stem);
+            if (normalized.Length == 0) return plainName;
+            var bases = entries.Where(e => !e.IsFolder
+                    && !string.Equals(Rules.Ext(e.Name), ext, StringComparison.OrdinalIgnoreCase)
+                    && (Rules.IsAudioLike(e.Name) || Rules.CompanionExt.Contains(Rules.Ext(e.Name))))
+                .Select(e => Path.GetFileNameWithoutExtension(e.Name))
+                .Where(b => Rules.NormalizeBase(b) == normalized)
+                .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            string exactBase = bases.FirstOrDefault(b => string.Equals(b, stem, StringComparison.OrdinalIgnoreCase));
+            if (exactBase != null) return exactBase + ext;
+            return bases.Count == 1 ? bases[0] + ext : plainName;
         }
 
         void AddRemoteTracks()
@@ -1237,6 +1283,7 @@ namespace M3U8Tool
         {
             SetPlaylistSelection(null);
             doc = PlaylistDoc.Parse("新歌单.m3u8", "#EXTM3U\r\n");
+            loadedPlaylist = null;
             savedPlaylistText = null;
         }
 
@@ -1251,7 +1298,8 @@ namespace M3U8Tool
             string name = doc.Name;
             string text = doc.Serialize();
             bool isDraft = savedPlaylistText == null;
-            string expected = loadedPlaylistText;
+            var expected = loadedPlaylist;
+            PlaylistSnapshot written = null;
             RunBg("正在写入 " + name + " …", () => WithLibraryLock(() =>
             {
                 if (isDraft)
@@ -1265,15 +1313,15 @@ namespace M3U8Tool
                 }
                 else
                 {
-                    if (!backend.FileExists(name) || backend.ReadText(name) != expected)
-                        throw new IOException("歌单已被其他窗口或程序修改或移除。当前编辑仍然保留，请先导出副本，再重新载入歌单。");
+                    RequireCurrentPlaylist(name, expected);
                     backend.WriteText(name, text);
                 }
+                written = ReadBack(name, PlaylistDoc.Encode(text));
             }),
             () =>
             {
                 savedPlaylistText = text;
-                loadedPlaylistText = text;
+                loadedPlaylist = written;
                 if (isDraft)
                 {
                     doc.Name = name;
@@ -1282,6 +1330,12 @@ namespace M3U8Tool
                 }
                 else UpdatePlaylistHeading();
                 SetStatus(string.Format("已保存 {0}（{1} 首）。", name, doc.Items.Count));
+                if (written == null)
+                {
+                    SetStatus(ReloadNotice);
+                    MessageBox.Show(this, ReloadNotice, "歌单已写入", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
                 if (after != null) after();
                 else MessageBox.Show(this, string.Format("已{0}：\r\n{1}\r\n共 {2} 首。",
                     btnSaveDev.Text, name, doc.Items.Count), "完成", MessageBoxButtons.OK, MessageBoxIcon.Information);
@@ -1421,17 +1475,14 @@ namespace M3U8Tool
 
         void SelectPath(string path)
         {
-            var parts = path.Split(new[] { '/', '\\' }, StringSplitOptions.RemoveEmptyEntries);
+            var parts = Rules.PathKey(path).Split(new[] { '/' }, StringSplitOptions.RemoveEmptyEntries);
             var cur = root;
-            string acc = "";
-            foreach (var p in parts)
+            foreach (var part in parts)
             {
                 Fill(cur);
-                TreeNode next = null;
-                foreach (TreeNode c in cur.Nodes) if (c.Text == p) { next = c; break; }
+                var next = cur.Nodes.Cast<TreeNode>().FirstOrDefault(child =>
+                    string.Equals(child.Text, part, StringComparison.OrdinalIgnoreCase));
                 if (next == null) break;
-                acc = acc.Length == 0 ? p : acc + "/" + p;
-                next.Tag = acc;
                 cur = next;
             }
             tv.SelectedNode = cur;

@@ -17,12 +17,30 @@ namespace M3U8Tool
         public bool IsFolder;
     }
 
+    public sealed class PlaylistSnapshot
+    {
+        public readonly string FileId;
+        public readonly byte[] Bytes;
+
+        public PlaylistSnapshot(string fileId, byte[] bytes)
+        {
+            FileId = fileId;
+            Bytes = bytes;
+        }
+
+        public bool Matches(PlaylistSnapshot other)
+        {
+            return other != null && FileId == other.FileId && Bytes.SequenceEqual(other.Bytes);
+        }
+    }
+
     public interface IBackend : IDisposable
     {
         string Label { get; }
         List<DirEntry> List(string relDir);          // relDir "" = the Music folder
         bool FileExists(string relPath);
         string ReadText(string relPath);
+        PlaylistSnapshot ReadPlaylist(string relPath);
         void CreateText(string relPath, string text); // fail if the destination already exists
         void WriteText(string relPath, string text); // create or replace
         void Upload(string localFile, string relDir, string remoteName);
@@ -58,7 +76,34 @@ namespace M3U8Tool
         }
 
         public bool FileExists(string rel) { return File.Exists(Full(rel)); }
-        public string ReadText(string rel) { return PlaylistDoc.Decode(rel, File.ReadAllBytes(Full(rel))); }
+        public string ReadText(string rel) { return PlaylistDoc.Decode(rel, ReadPlaylist(rel).Bytes, FileExists, null); }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct FileInformation
+        {
+            public uint Attributes;
+            public System.Runtime.InteropServices.ComTypes.FILETIME Created, Accessed, Written;
+            public uint Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool GetFileInformationByHandle(Microsoft.Win32.SafeHandles.SafeFileHandle file, out FileInformation info);
+
+        public PlaylistSnapshot ReadPlaylist(string rel)
+        {
+            string path = Full(rel);
+            using (var input = File.OpenRead(path))
+            using (var bytes = new MemoryStream())
+            {
+                FileInformation info;
+                string id = File.GetCreationTimeUtc(path).Ticks.ToString();
+                if (Environment.OSVersion.Platform == PlatformID.Win32NT && GetFileInformationByHandle(input.SafeFileHandle, out info))
+                    id = string.Format("{0}:{1}:{2}:{3}:{4}", info.Volume, info.IndexHigh, info.IndexLow,
+                        info.Created.dwHighDateTime, info.Created.dwLowDateTime);
+                input.CopyTo(bytes);
+                return new PlaylistSnapshot(id, bytes.ToArray());
+            }
+        }
 
         public void CreateText(string rel, string text) { SaveText(Full(rel), text, false); }
         public void WriteText(string rel, string text) { SaveText(Full(rel), text, true); }
@@ -227,7 +272,12 @@ namespace M3U8Tool
         }
 
         public bool FileExists(string relPath) { return s.ResolveFile(basePath + "/" + relPath.Replace('\\', '/')) != null; }
-        public string ReadText(string relPath) { return s.ReadTextFile(basePath + "/" + relPath.Replace('\\', '/')); }
+        public PlaylistSnapshot ReadPlaylist(string relPath)
+        {
+            return s.ReadPlaylistFile(basePath + "/" + relPath.Replace('\\', '/'));
+        }
+
+        public string ReadText(string relPath) { return PlaylistDoc.Decode(relPath, ReadPlaylist(relPath).Bytes, FileExists, null); }
 
         public void CreateText(string relPath, string text) { WriteText(relPath, text, false); }
 
@@ -239,7 +289,7 @@ namespace M3U8Tool
             // or leave litter behind (that was the "访问被拒绝" on save).
             string dir = DirId(ParentOf(relPath));
             if (dir == null) throw new Exception("目标文件夹不存在：" + ParentOf(relPath));
-            byte[] bytes = new UTF8Encoding(true).GetBytes(text);
+            byte[] bytes = PlaylistDoc.Encode(text);
             s.UploadBytes(bytes, dir, NameOf(relPath), replaceExisting);
         }
 
@@ -328,6 +378,17 @@ namespace M3U8Tool
 
         public static string Decode(string name, byte[] bytes)
         {
+            return Decode(name, bytes, null, null);
+        }
+
+        public static byte[] Encode(string text)
+        {
+            var encoding = new UTF8Encoding(true, true);
+            return encoding.GetPreamble().Concat(encoding.GetBytes(text)).ToArray();
+        }
+
+        public static string Decode(string name, byte[] bytes, Func<string, bool> fileExists, Func<string, string, bool> chooseGbk)
+        {
             var utf8 = new UTF8Encoding(true, true);
             Encoding[] encodings = {
                 new UTF32Encoding(false, true, true), new UTF32Encoding(true, true, true),
@@ -339,13 +400,45 @@ namespace M3U8Tool
                 if (bytes.Take(bom.Length).SequenceEqual(bom))
                     return encoding.GetString(bytes, bom.Length, bytes.Length - bom.Length);
             }
-            try { return utf8.GetString(bytes); }
+            bool legacy = name.EndsWith(".m3u", StringComparison.OrdinalIgnoreCase);
+            string unicode;
+            try { unicode = utf8.GetString(bytes); }
             catch (DecoderFallbackException)
             {
-                if (name.EndsWith(".m3u", StringComparison.OrdinalIgnoreCase))
-                    return Encoding.GetEncoding(936, EncoderFallback.ExceptionFallback, DecoderFallback.ExceptionFallback).GetString(bytes);
+                if (legacy) return StrictGbk().GetString(bytes);
                 throw new InvalidDataException("歌单含有无效的 UTF-8 文本，请确认编码：" + name);
             }
+            if (!legacy || bytes.All(value => value < 128)) return unicode;
+
+            string gbk;
+            try { gbk = StrictGbk().GetString(bytes); }
+            catch (DecoderFallbackException) { return unicode; }
+            if (gbk == unicode) return unicode;
+            // A BOM-less M3U can be valid in both encodings. Only distinct paths
+            // that actually exist can distinguish them without asking the user.
+            var utfPaths = TrackPaths(name, unicode);
+            var gbkPaths = TrackPaths(name, gbk);
+            if (fileExists != null)
+            {
+                bool utfMatch = utfPaths.Except(gbkPaths, StringComparer.OrdinalIgnoreCase).Any(fileExists);
+                bool gbkMatch = gbkPaths.Except(utfPaths, StringComparer.OrdinalIgnoreCase).Any(fileExists);
+                if (utfMatch != gbkMatch) return gbkMatch ? gbk : unicode;
+            }
+            if (chooseGbk == null) throw new InvalidDataException("无法确定歌单使用 UTF-8 还是 GBK，请在工具中打开并选择编码。");
+            var samples = unicode.Split('\n').Zip(gbk.Split('\n'), (u, g) => new { Utf = u, Gbk = g })
+                .First(pair => pair.Utf != pair.Gbk);
+            return chooseGbk(samples.Utf.TrimEnd('\r'), samples.Gbk.TrimEnd('\r')) ? gbk : unicode;
+        }
+
+        static Encoding StrictGbk()
+        {
+            return Encoding.GetEncoding(936, EncoderFallback.ExceptionFallback, DecoderFallback.ExceptionFallback);
+        }
+
+        static IEnumerable<string> TrackPaths(string name, string text)
+        {
+            return Parse(name, text).Items.Select(item => Rules.PathKey(item.Path))
+                .Where(path => !Path.IsPathRooted(path) && path.IndexOf(':') < 0 && !path.Split('/').Contains(".."));
         }
 
         public static PlaylistDoc Parse(string name, string text)
