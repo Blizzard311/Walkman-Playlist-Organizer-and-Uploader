@@ -32,7 +32,7 @@ namespace M3U8Tool
         internal static string CheckForUpdate()
         {
             // The startup deadline also covers DNS, proxy discovery and response parsing.
-            var check = Task.Factory.StartNew(QueryLatestRelease, CancellationToken.None,
+            var check = Task.Factory.StartNew<string>(QueryLatestRelease, CancellationToken.None,
                 TaskCreationOptions.None, TaskScheduler.Default);
             return check.Wait(StartupTimeoutMilliseconds) ? check.Result : null;
         }
