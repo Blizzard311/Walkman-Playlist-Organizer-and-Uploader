@@ -1,6 +1,6 @@
 # Walkman歌单整理上传工具（M3U8）
 
-一个面向 Sony Walkman NW-A306 的 Windows 桌面工具，支持通过 USB 上传歌曲、管理歌单，也可以在电脑上先整理好歌单。
+一个面向 Sony Walkman 的 Windows 桌面工具（已在A306上完成验证），支持通过 USB 上传歌曲、管理歌单，也可以在电脑上先整理好歌单。
 
 ## 下载与运行
 
