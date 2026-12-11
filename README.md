@@ -2,6 +2,8 @@
 
 一个面向 Sony Walkman 的 Windows 桌面工具（已在A306上完成验证），支持通过 USB 上传歌曲、管理歌单，也可以在电脑上先整理好歌单。
 
+由 Blizzard311 开发。
+
 ## 下载与运行
 
 从 [GitHub Releases](https://github.com/Blizzard311/Walkman-Playlist-Organizer-and-Uploader/releases/latest) 下载最新版 EXE，在 Windows 上双击运行。
@@ -27,5 +29,7 @@
 ```powershell
 powershell -NoProfile -File .\build.ps1
 ```
+
+构建发布版时传入标签，例如 `powershell -NoProfile -File .\build.ps1 -ReleaseTag v2.32.0`。脚本会核对 EXE 的产品版本和 Windows 文件版本。
 
 USB/MTP 测试需要在 Windows 上连接实体 Walkman。仓库只包含工具源码和构建文件。

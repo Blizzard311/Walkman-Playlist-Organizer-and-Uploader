@@ -1,3 +1,5 @@
+param([string]$ReleaseTag)
+
 $ErrorActionPreference = 'Stop'
 $app = $PSScriptRoot
 $csc = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
@@ -35,5 +37,15 @@ if (Test-Path $out) { Remove-Item $out -Force }
     $src
 
 if ($LASTEXITCODE -ne 0) { throw "compile failed with exit code $LASTEXITCODE" }
+
+if ($ReleaseTag) {
+    $versionInfo = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($out)
+    $productVersion = $versionInfo.ProductVersion
+    $fileVersion = $versionInfo.FileVersion
+    if ($ReleaseTag -cne "v$productVersion" -or $fileVersion -cne "$productVersion.0") {
+        throw "Release tag '$ReleaseTag' does not match product version '$productVersion' and file version '$fileVersion'."
+    }
+}
+
 Write-Host ""
 Write-Host ("built: {0}  ({1:N0} bytes)" -f $out, (Get-Item $out).Length)

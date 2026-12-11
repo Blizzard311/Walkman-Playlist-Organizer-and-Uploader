@@ -11,14 +11,23 @@ using System.Text;
 using System.Windows.Forms;
 using WpdTool;
 
-[assembly: AssemblyVersion("2.3.0.0")]
-[assembly: AssemblyFileVersion("2.3.0.0")]
-[assembly: AssemblyInformationalVersion("2.3")]
+[assembly: AssemblyVersion(M3U8Tool.AppInfo.WindowsVersion)]
+[assembly: AssemblyFileVersion(M3U8Tool.AppInfo.WindowsVersion)]
+[assembly: AssemblyInformationalVersion(M3U8Tool.AppInfo.Version)]
 [assembly: AssemblyTitle(M3U8Tool.MainForm.AppName)]
 [assembly: AssemblyProduct(M3U8Tool.MainForm.AppName)]
+[assembly: AssemblyCompany(M3U8Tool.AppInfo.Author)]
+[assembly: AssemblyCopyright("© " + M3U8Tool.AppInfo.Author)]
 
 namespace M3U8Tool
 {
+    static class AppInfo
+    {
+        internal const string Version = "2.32.0";
+        internal const string WindowsVersion = Version + ".0";
+        internal const string Author = "Blizzard311";
+    }
+
     static class Program
     {
         public static readonly string LogPath =
@@ -138,6 +147,7 @@ namespace M3U8Tool
             progress = new ToolStripProgressBar { Visible = false, Style = ProgressBarStyle.Marquee, Width = 140 };
             status.Items.Add(statusLabel);
             status.Items.Add(progress);
+            status.Items.Add(new ToolStripStatusLabel("v" + AppInfo.Version + " · " + AppInfo.Author));
 
             shell.Controls.Add(BuildConnectionHeader(), 0, 0);
             shell.Controls.Add(workspace, 0, 1);
