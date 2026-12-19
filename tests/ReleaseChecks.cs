@@ -14,16 +14,26 @@ static class ReleaseChecks
         Console.WriteLine("PASS " + name);
     }
 
+    [STAThread]
     static void Main()
     {
+        Check("v2.32.0 detects the stable patch release",
+            UpdateTag("v2.32.1", installed: "2.32.0") == "v2.32.1"
+            && UpdateTag("v2.32.1", draft: true, installed: "2.32.0") == null
+            && UpdateTag("v2.32.1", prerelease: true, installed: "2.32.0") == null);
         Check("startup check finds a newer stable release", UpdateTag("v2.33.0") == "v2.33.0");
         Check("startup check handles older and equivalent tags",
-            UpdateTag("v2.31") == null && UpdateTag("v2.32") == null && UpdateTag("v2.32.0.0") == null);
+            UpdateTag("v2.31") == null && UpdateTag("v2.32") == null && UpdateTag("v2.32.0") == null
+            && UpdateTag("v" + AppInfo.Version) == null && UpdateTag("v" + AppInfo.WindowsVersion) == null);
         Check("startup check ignores draft, prerelease and invalid tags",
             UpdateTag("v2.33.0", draft: true) == null && UpdateTag("v2.33.0", prerelease: true) == null
             && UpdateTag("v2.33.0-rc1") == null);
         using (var invalid = new MemoryStream(Encoding.UTF8.GetBytes("{broken")))
             Check("startup check tolerates an invalid release response", UpdateChecker.FindNewerVersion(invalid, AppInfo.Version) == null);
+
+        var patterns = Rules.AudioFileFilter.Split(new[] { '|' })[1].Split(new[] { ';' });
+        Check("the upload picker includes all supported audio formats",
+            Rules.AudioExt.All(ext => patterns.Contains("*" + ext)));
 
         string root = Path.Combine(Path.GetTempPath(), "walkman-check-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
@@ -50,6 +60,31 @@ static class ReleaseChecks
             string old = "#EXTM3U\r\nold.mp3\r\n";
             fs.CreateText("mix.m3u8", old);
             string target = Path.Combine(root, "mix.m3u8");
+            Check("in-place exports are distinguished from copies with the same name",
+                fs.IsSamePath("mix.m3u8", Path.Combine(root, ".", "mix.m3u8"))
+                && !fs.IsSamePath("mix.m3u8", Path.Combine(root, "copies", "mix.m3u8"))
+                && !fs.IsSamePath("mix.m3u8", Path.Combine(root, "mix.m3u")));
+            if (Environment.OSVersion.Platform == PlatformID.Win32NT)
+                Check("Windows recognizes a case-only difference in the export path",
+                    fs.IsSamePath("mix.m3u8", Path.Combine(root, "MIX.M3U8")));
+
+            // A hidden WinForms window needs a display on Mono. Do not show it or
+            // start automatic device discovery during these state checks.
+            if (Environment.OSVersion.Platform == PlatformID.Win32NT || !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("DISPLAY")))
+            {
+                using (var form = new MainForm())
+                {
+                    var doc = PlaylistDoc.Parse("mix.m3u8", old);
+                    form.SetPlaylistDocument(doc, fs.ReadPlaylist(doc.Name));
+                    Check("a verified playlist is clean", !form.HasUnsavedPlaylist());
+                    doc.Items[0].Path = "edited.mp3";
+                    Check("an edit is protected", form.HasUnsavedPlaylist());
+                    form.SetPlaylistDocument(doc, null);
+                    Check("an unverified write still protects the displayed contents", form.HasUnsavedPlaylist());
+                    form.SetPlaylistDocument(null);
+                    Check("an empty editor needs no confirmation", !form.HasUnsavedPlaylist());
+                }
+            }
             byte[] original = File.ReadAllBytes(target);
             bool rejected = false;
             try { fs.WriteText("mix.m3u8", new string('x', 8192) + "\ud800"); }
@@ -120,12 +155,12 @@ static class ReleaseChecks
         finally { Directory.Delete(root, true); }
     }
 
-    static string UpdateTag(string tag, bool draft = false, bool prerelease = false)
+    static string UpdateTag(string tag, bool draft = false, bool prerelease = false, string installed = AppInfo.Version)
     {
         string json = "{\"tag_name\":\"" + tag + "\",\"draft\":" + (draft ? "true" : "false")
             + ",\"prerelease\":" + (prerelease ? "true" : "false") + "}";
         using (var stream = new MemoryStream(Encoding.UTF8.GetBytes(json)))
-            return UpdateChecker.FindNewerVersion(stream, AppInfo.Version);
+            return UpdateChecker.FindNewerVersion(stream, installed);
     }
 
     sealed class CountingInput : Stream

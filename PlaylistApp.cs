@@ -24,7 +24,7 @@ namespace M3U8Tool
 {
     static class AppInfo
     {
-        internal const string Version = "2.32.0";
+        internal const string Version = "2.32.1";
         internal const string WindowsVersion = Version + ".0";
         internal const string Author = "Blizzard311";
     }
@@ -624,9 +624,16 @@ namespace M3U8Tool
         }
 
         // ----------------------------------------------------------- playlists
-        bool HasUnsavedPlaylist()
+        // A named file with no verified snapshot must stay protected like an edit,
+        // but must not be saved as a new draft or overwritten without a reload.
+        bool WriteUnverified
         {
-            return doc != null && (savedPlaylistText == null || doc.Serialize() != savedPlaylistText);
+            get { return savedPlaylistText != null && loadedPlaylist == null; }
+        }
+
+        internal bool HasUnsavedPlaylist()
+        {
+            return doc != null && (loadedPlaylist == null || doc.Serialize() != savedPlaylistText);
         }
 
         protected override void OnFormClosing(FormClosingEventArgs e)
@@ -653,6 +660,14 @@ namespace M3U8Tool
         {
             if (busy) return;
             if (!HasUnsavedPlaylist()) { next(); return; }
+            if (WriteUnverified)
+            {
+                if (MessageBox.Show(this, "未能核对写入后的歌单，继续可能丢失当前编辑。\r\n"
+                    + "如需保留，请先选择「否」，再通过「更多」导出副本。\r\n\r\n仍要继续吗？",
+                    "保存结果未核实", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
+                    MessageBoxDefaultButton.Button2) == DialogResult.Yes) next();
+                return;
+            }
 
             var choice = MessageBox.Show(this, "当前歌单有未保存的修改。\r\n是否先保存？",
                 "未保存的修改", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button3);
@@ -751,16 +766,15 @@ namespace M3U8Tool
             () =>
             {
                 SetPlaylistSelection(name);
-                SetPlaylistDocument(loaded);
-                loadedPlaylist = original;
+                SetPlaylistDocument(loaded, original);
                 SetStatus(string.Format("已载入 {0}：{1} 首。", doc.Name, doc.Items.Count));
             });
         }
 
-        void SetPlaylistDocument(PlaylistDoc playlist)
+        internal void SetPlaylistDocument(PlaylistDoc playlist, PlaylistSnapshot snapshot = null)
         {
             doc = playlist;
-            loadedPlaylist = null;
+            loadedPlaylist = snapshot;
             savedPlaylistText = playlist == null ? null : playlist.Serialize();
             ApplyIndex();
             RefreshTracks();
@@ -821,7 +835,7 @@ namespace M3U8Tool
             lblPlaylistName.Text = doc == null ? "未选择歌单" : doc.Name;
             bool unsaved = HasUnsavedPlaylist();
             lblPlaylistState.Text = doc == null ? "" : string.Format("{0} 首   ·   {1}", doc.Items.Count,
-                unsaved ? "有未保存修改" : "已保存");
+                WriteUnverified ? "保存结果未核实" : unsaved ? "有未保存修改" : "已保存");
             lblPlaylistState.ForeColor = unsaved ? Amber : Muted;
         }
 
@@ -859,7 +873,7 @@ namespace M3U8Tool
             return null;
         }
 
-        const string ReloadNotice = "未能核对写入后的歌单，请重新载入。";
+        const string ReloadNotice = "未能核对写入后的歌单。如需保留当前编辑，请先导出副本，再重新载入。";
 
         void NewPlaylist()
         {
@@ -885,8 +899,7 @@ namespace M3U8Tool
             () =>
             {
                 SetPlaylistList(lstPlaylists.Items.Cast<string>().Concat(new[] { name }), name);
-                SetPlaylistDocument(PlaylistDoc.Parse(name, empty));
-                loadedPlaylist = created;
+                SetPlaylistDocument(PlaylistDoc.Parse(name, empty), created);
                 SetStatus("已创建：" + name + (created == null ? "。" + ReloadNotice : ""));
             });
         }
@@ -938,8 +951,8 @@ namespace M3U8Tool
             () =>
             {
                 SetPlaylistList(lstPlaylists.Items.Cast<string>().Select(n => n == name ? to : n), to);
-                if (doc != null) { doc.Name = to; RefreshTracks(); }
                 loadedPlaylist = renamed;
+                if (doc != null) { doc.Name = to; RefreshTracks(); }
                 SetStatus("已重命名为：" + to + (renamed == null ? "。" + ReloadNotice : ""));
             });
         }
@@ -1088,7 +1101,7 @@ namespace M3U8Tool
             {
                 d.Title = "选择要上传到" + (backend != null && backend.IsRemote ? "设备" : "文件夹") + "的歌曲";
                 d.Multiselect = true;
-                d.Filter = "音频文件|*.flac;*.mp3;*.wav;*.m4a;*.ape;*.aac;*.wma;*.dsf;*.dff;*.aif;*.aiff;*.mka|所有文件|*.*";
+                d.Filter = Rules.AudioFileFilter;
                 string sourceDirectory = uploadFolders.ReadSourceDirectory();
                 if (sourceDirectory != null) d.InitialDirectory = sourceDirectory;
                 if (d.ShowDialog(this) != DialogResult.OK) return;
@@ -1407,13 +1420,13 @@ namespace M3U8Tool
                     RefreshTracks();
                 }
                 else UpdatePlaylistHeading();
-                SetStatus(string.Format("已保存 {0}（{1} 首）。", name, doc.Items.Count));
                 if (written == null)
                 {
                     SetStatus(ReloadNotice);
-                    MessageBox.Show(this, ReloadNotice, "歌单已写入", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    MessageBox.Show(this, ReloadNotice, "保存结果未核实", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     return;
                 }
+                SetStatus(string.Format("已保存 {0}（{1} 首）。", name, doc.Items.Count));
                 if (after != null) after();
                 else MessageBox.Show(this, string.Format("已{0}：\r\n{1}\r\n共 {2} 首。",
                     btnSaveDev.Text, name, doc.Items.Count), "完成", MessageBoxButtons.OK, MessageBoxIcon.Information);
@@ -1431,6 +1444,15 @@ namespace M3U8Tool
                 if (d.ShowDialog(this) != DialogResult.OK) return;
                 try
                 {
+                    // Exporting over the open file needs the same revision check and
+                    // read-back as Save. A separate copy leaves the editor untouched.
+                    var local = backend as FsBackend;
+                    if (local != null && !backend.IsRemote && savedPlaylistText != null
+                        && local.IsSamePath(doc.Name, d.FileName))
+                    {
+                        SaveToDevice();
+                        return;
+                    }
                     FsBackend.SaveText(d.FileName, doc.Serialize(), true);
                     SetStatus("已导出到 " + d.FileName);
                 }

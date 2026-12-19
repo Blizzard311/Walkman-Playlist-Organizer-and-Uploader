@@ -66,6 +66,13 @@ namespace M3U8Tool
             return Path.Combine(root, rel.Replace('/', Path.DirectorySeparatorChar).Replace('\\', Path.DirectorySeparatorChar));
         }
 
+        internal bool IsSamePath(string rel, string path)
+        {
+            var comparison = Environment.OSVersion.Platform == PlatformID.Win32NT
+                ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            return string.Equals(Path.GetFullPath(Full(rel)), Path.GetFullPath(path), comparison);
+        }
+
         public List<DirEntry> List(string relDir)
         {
             var outp = new List<DirEntry>();
@@ -523,6 +530,11 @@ namespace M3U8Tool
         {
             ".flac",".mp3",".wav",".m4a",".ape",".aac",".wma",".dsf",".dff",".aif",".aiff",".m4b",".alac",".mp4",".mka"
         };
+
+        internal static string AudioFileFilter
+        {
+            get { return "音频文件|" + string.Join(";", AudioExt.Select(ext => "*" + ext)) + "|所有文件|*.*"; }
+        }
 
         public static readonly HashSet<string> NotPlayableExt = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
