@@ -24,8 +24,8 @@ namespace M3U8Tool
 {
     static class AppInfo
     {
-        internal const string Version = "2.32.1";
-        internal const string WindowsVersion = Version + ".0";
+        internal const string Version = "2.33";
+        internal const string WindowsVersion = Version + ".0.0";
         internal const string Author = "Blizzard311";
     }
 

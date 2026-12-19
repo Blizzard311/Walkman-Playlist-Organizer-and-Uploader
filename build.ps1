@@ -52,7 +52,9 @@ if ($ReleaseTag) {
     $versionInfo = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($out)
     $productVersion = $versionInfo.ProductVersion
     $fileVersion = $versionInfo.FileVersion
-    if ($ReleaseTag -cne "v$productVersion" -or $fileVersion -cne "$productVersion.0") {
+    # Windows file versions always have four components, including for v2.33.
+    $expectedFileVersion = if ($productVersion -match '^\d+\.\d+$') { "$productVersion.0.0" } else { "$productVersion.0" }
+    if ($ReleaseTag -cne "v$productVersion" -or $fileVersion -cne $expectedFileVersion) {
         throw "Release tag '$ReleaseTag' does not match product version '$productVersion' and file version '$fileVersion'."
     }
 }

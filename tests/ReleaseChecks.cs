@@ -17,17 +17,19 @@ static class ReleaseChecks
     [STAThread]
     static void Main()
     {
-        Check("v2.32.0 detects the stable patch release",
-            UpdateTag("v2.32.1", installed: "2.32.0") == "v2.32.1"
-            && UpdateTag("v2.32.1", draft: true, installed: "2.32.0") == null
-            && UpdateTag("v2.32.1", prerelease: true, installed: "2.32.0") == null);
-        Check("startup check finds a newer stable release", UpdateTag("v2.33.0") == "v2.33.0");
+        Check("v2.32.0 detects the stable v2.33 release",
+            UpdateTag("v2.33", installed: "2.32.0") == "v2.33"
+            && UpdateTag("v2.33", draft: true, installed: "2.32.0") == null
+            && UpdateTag("v2.33", prerelease: true, installed: "2.32.0") == null);
+        Check("startup check finds a newer stable release",
+            UpdateTag("v2.33.1") == "v2.33.1" && UpdateTag("v2.34") == "v2.34");
         Check("startup check handles older and equivalent tags",
             UpdateTag("v2.31") == null && UpdateTag("v2.32") == null && UpdateTag("v2.32.0") == null
-            && UpdateTag("v" + AppInfo.Version) == null && UpdateTag("v" + AppInfo.WindowsVersion) == null);
+            && UpdateTag("v2.33.0") == null && UpdateTag("v" + AppInfo.Version) == null
+            && UpdateTag("v" + AppInfo.WindowsVersion) == null);
         Check("startup check ignores draft, prerelease and invalid tags",
-            UpdateTag("v2.33.0", draft: true) == null && UpdateTag("v2.33.0", prerelease: true) == null
-            && UpdateTag("v2.33.0-rc1") == null);
+            UpdateTag("v2.34", draft: true) == null && UpdateTag("v2.34", prerelease: true) == null
+            && UpdateTag("v2.34-rc1") == null);
         using (var invalid = new MemoryStream(Encoding.UTF8.GetBytes("{broken")))
             Check("startup check tolerates an invalid release response", UpdateChecker.FindNewerVersion(invalid, AppInfo.Version) == null);
 
